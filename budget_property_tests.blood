@@ -1,0 +1,297 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// roundtrip tests, and zero-trap fuzz suites for `pkcs8_spki`.
+namespace pkcs8_spki
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+/// Proves zero heap allocations across:
+/// - `parse_private_key_info_ref` (PKCS#8 v1 P-256 + PKCS#8 v2 Ed25519 with attributes & publicKey)
+/// - `PrivateKeyInfoRef.encode_into` + `encode_private_key_info_into`
+/// - `decode_pem_into` + `encode_pem_into`
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_pkcs8_der_and_pem() -> u64 fails { Error } {
+    let der_buf: [u8; 256] = [0u8; 256]
+    let enc_buf: [u8; 256] = [0u8; 256]
+    let pem_buf: [u8; 512] = [0u8; 512]
+
+    // 1. Decode P-256 PEM -> DER -> parse PrivateKeyInfoRef -> re-encode DER & PEM
+    let (lab_span, der_len): (Span, u64) = decode_pem_into(VEC_P256_PRIV_PEM, mut der_buf)?
+    assert std.bytes.eq(lab_span.slice(VEC_P256_PRIV_PEM), PEM_LABEL_PRIVATE_KEY)
+    assert der_len == 138u64
+    let p256: PrivateKeyInfoRef = parse_private_key_info_ref(der_buf[0u64..der_len])?
+    assert p256.version == .V1
+    assert p256.algorithm.oid == OID_EC_PUBLIC_KEY
+    assert p256.algorithm.parameters_oid(der_buf[0u64..der_len])? == OID_P256
+    let re_len: u64 = p256.encode_into(der_buf[0u64..der_len], mut enc_buf)?
+    assert re_len == der_len
+    assert std.bytes.eq(enc_buf[0u64..re_len], VEC_P256_PRIV_DER)
+    let pem_len: u64 = encode_pem_into(PEM_LABEL_PRIVATE_KEY, enc_buf[0u64..re_len], .LF, mut pem_buf)?
+    assert std.bytes.eq(pem_buf[0u64..pem_len], VEC_P256_PRIV_PEM)
+
+    // 2. Parse PKCS#8 v2 Ed25519 (with [0] attributes + [1] publicKey) -> direct encode_private_key_info_into
+    let v2: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_ED25519_PRIV_V2_DER)?
+    assert v2.version == .V2
+    let .Some(attr_span) = v2.attributes else { fail .UnexpectedEof }
+    let .Some(pub_bs) = v2.public_key else { fail .MissingPublicKey }
+    let built_len: u64 = encode_private_key_info_into(
+        v2.algorithm.oid,
+        [],
+        v2.private_key_bytes(VEC_ED25519_PRIV_V2_DER),
+        attr_span.slice(VEC_ED25519_PRIV_V2_DER),
+        true,
+        pub_bs.unused_bits,
+        pub_bs.raw_bytes(VEC_ED25519_PRIV_V2_DER),
+        mut enc_buf,
+    )?
+    assert built_len == 116u64
+    assert std.bytes.eq(enc_buf[0u64..built_len], VEC_ED25519_PRIV_V2_DER)
+    re_len + pem_len + built_len
+}
+
+/// Proves zero heap allocations across:
+/// - `decode_pem_into` -> `parse_spki_ref` -> `fingerprint_bytes_into` -> `spki_pin_sha256_into` -> `encode_spki_into` -> `encode_pem_into`
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_spki_and_fingerprint() -> u64 fails { Error } {
+    let der_buf: [u8; 512] = [0u8; 512]
+    let enc_buf: [u8; 512] = [0u8; 512]
+    let pem_buf: [u8; 768] = [0u8; 768]
+    let fp: [u8; 32] = [0u8; 32]
+    let pin: [u8; 32] = [0u8; 32]
+
+    let (lab_span, der_len): (Span, u64) = decode_pem_into(VEC_RSA2048_PUB_PEM, mut der_buf)?
+    assert std.bytes.eq(lab_span.slice(VEC_RSA2048_PUB_PEM), PEM_LABEL_PUBLIC_KEY)
+    let spki: SubjectPublicKeyInfoRef = parse_spki_ref(der_buf[0u64..der_len])?
+    assert spki.algorithm.oid == OID_RSA_ENCRYPTION
+    assert spki.algorithm.parameters_is_null()
+    spki.fingerprint_bytes_into(der_buf[0u64..der_len], mut fp)?
+    spki.spki_pin_sha256_into(der_buf[0u64..der_len], mut pin)?
+    assert std.bytes.eq(fp, RSA2048_PUB_FP)
+    assert std.bytes.eq(pin, RSA2048_PUB_PIN)
+
+    let null_tlv: [u8; 2] = [0x05u8, 0x00u8]
+    let out_len: u64 = encode_spki_into(
+        spki.algorithm.oid,
+        null_tlv,
+        spki.subject_public_key.unused_bits,
+        spki.subject_public_key.raw_bytes(der_buf[0u64..der_len]),
+        mut enc_buf,
+    )?
+    assert std.bytes.eq(enc_buf[0u64..out_len], VEC_RSA2048_PUB_DER)
+    let pem_len: u64 = encode_pem_into(PEM_LABEL_PUBLIC_KEY, enc_buf[0u64..out_len], .LF, mut pem_buf)?
+    assert std.bytes.eq(pem_buf[0u64..pem_len], VEC_RSA2048_PUB_PEM)
+    out_len + pem_len
+}
+
+/// Proves zero heap allocations across FULL PBES2 encryption + DER parsing +
+/// constant-time PKCS#7 decryption (`PBKDF2-HMAC-SHA256` + `AES-256-CBC`)!
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_pbes2_encrypt_and_decrypt() -> u64 fails { Error } {
+    let salt: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let iv: [u8; 16] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x10u8,
+    ]
+    let params: Pbes2Params = Pbes2Params.pbkdf2_sha256_aes256_cbc(16u32, salt, iv)?
+    let plain_scratch: [u8; 128] = [0u8; 128]
+    let enc_der: [u8; 256] = [0u8; 256]
+    let dec_der: [u8; 128] = [0u8; 128]
+
+    let pk: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_ED25519_PRIV_V1_DER)?
+    let enc_len: u64 = pk.encrypt_with_params_into(
+        VEC_ED25519_PRIV_V1_DER,
+        params,
+        b"zero-alloc-pass",
+        mut plain_scratch,
+        mut enc_der,
+    )?
+    let parsed_enc: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(enc_der[0u64..enc_len])?
+    let pt_len: u64 = parsed_enc.decrypt_into(enc_der[0u64..enc_len], b"zero-alloc-pass", mut dec_der)?
+    assert pt_len == 48u64
+    assert std.bytes.eq(dec_der[0u64..pt_len], VEC_ED25519_PRIV_V1_DER)
+    enc_len + pt_len
+}
+
+test "budget_zero_alloc_pkcs8_spki_pem_pbes2" {
+    assert proof_zero_alloc_pkcs8_der_and_pem()? > 0u64
+    assert proof_zero_alloc_spki_and_fingerprint()? > 0u64
+    assert proof_zero_alloc_pbes2_encrypt_and_decrypt()? > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Roundtrip & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn fill_tape_bytes(mut t: std.Tape, mut dst: [u8], len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        dst[i] = t.pick(256u64).to_u8()
+        i += 1u64
+    }
+}
+
+test "property_pkcs8_v1_v2_der_and_pem_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alg_choice: u64 = t.pick(4u64)
+    let is_v2: bool = t.pick(2u64) == 1u64
+    let key_len: u64 = 16u64 + t.pick(160u64)
+    let priv_bytes: [u8; 176] = [0u8; 176]
+    fill_tape_bytes(mut t, mut priv_bytes, key_len)
+
+    let pub_len: u64 = 32u64 + t.pick(34u64)
+    let pub_bytes: [u8; 66] = [0u8; 66]
+    fill_tape_bytes(mut t, mut pub_bytes, pub_len)
+
+    let alg_oid: ObjectIdentifier = match alg_choice {
+        0u64 => OID_ED25519,
+        1u64 => OID_X25519,
+        2u64 => OID_EC_PUBLIC_KEY,
+        _ => OID_RSA_ENCRYPTION,
+    }
+    let param_buf: [u8; 16] = [0u8; 16]
+    let param_len: u64 = if alg_choice == 2u64 {
+        OID_P256.encode_tlv_into(mut param_buf, 0u64)?
+    } else if alg_choice == 3u64 {
+        param_buf[0u64] = TAG_NULL
+        param_buf[1u64] = 0x00u8
+        2u64
+    } else {
+        0u64
+    }
+
+    let der_buf: [u8; 512] = [0u8; 512]
+    let der_len: u64 = encode_private_key_info_into(
+        alg_oid,
+        param_buf[0u64..param_len],
+        priv_bytes[0u64..key_len],
+        [],
+        is_v2,
+        0u8,
+        pub_bytes[0u64..pub_len],
+        mut der_buf,
+    )?
+
+    let parsed: PrivateKeyInfoRef = parse_private_key_info_ref(der_buf[0u64..der_len])?
+    assert parsed.version == (if is_v2 { .V2 } else { .V1 })
+    assert parsed.algorithm.oid == alg_oid
+    assert std.bytes.eq(parsed.private_key_bytes(der_buf[0u64..der_len]), priv_bytes[0u64..key_len])
+    if is_v2 {
+        let .Some(pk) = parsed.public_key else { assert false; return }
+        assert std.bytes.eq(pk.raw_bytes(der_buf[0u64..der_len]), pub_bytes[0u64..pub_len])
+    } else {
+        assert parsed.public_key.is_none()
+    }
+
+    // Re-encode DER & PEM roundtrip
+    let re_der: [u8; 512] = [0u8; 512]
+    let re_len: u64 = parsed.encode_into(der_buf[0u64..der_len], mut re_der)?
+    assert std.bytes.eq(re_der[0u64..re_len], der_buf[0u64..der_len])
+
+    let pem_buf: [u8; 1024] = [0u8; 1024]
+    let le: LineEnding = if t.pick(2u64) == 0u64 { .LF } else { .CRLF }
+    let pem_len: u64 = encode_pem_into(PEM_LABEL_PRIVATE_KEY, re_der[0u64..re_len], le, mut pem_buf)?
+    let dec_buf: [u8; 512] = [0u8; 512]
+    let (lab, dec_len): (Span, u64) = decode_pem_into(pem_buf[0u64..pem_len], mut dec_buf)?
+    assert std.bytes.eq(lab.slice(pem_buf[0u64..pem_len]), PEM_LABEL_PRIVATE_KEY)
+    assert std.bytes.eq(dec_buf[0u64..dec_len], der_buf[0u64..der_len])
+}
+
+test "property_spki_der_pem_and_fingerprint_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let unused: u8 = t.pick(8u64).to_u8()
+    let pk_len: u64 = 1u64 + t.pick(128u64)
+    let pk_bytes: [u8; 129] = [0u8; 129]
+    fill_tape_bytes(mut t, mut pk_bytes, pk_len)
+    if unused > 0u8 {
+        let mask: u8 = ~((1u8 << unused) - 1u8)
+        pk_bytes[pk_len - 1u64] = pk_bytes[pk_len - 1u64] & mask
+    }
+
+    let der_buf: [u8; 256] = [0u8; 256]
+    let der_len: u64 = encode_spki_into(OID_ED25519, [], unused, pk_bytes[0u64..pk_len], mut der_buf)?
+    let spki: SubjectPublicKeyInfoRef = parse_spki_ref(der_buf[0u64..der_len])?
+    assert spki.algorithm.oid == OID_ED25519
+    assert spki.subject_public_key.unused_bits == unused
+    assert std.bytes.eq(spki.subject_public_key.raw_bytes(der_buf[0u64..der_len]), pk_bytes[0u64..pk_len])
+    assert std.bytes.eq(spki.fingerprint_bytes(der_buf[0u64..der_len]), std.crypto.sha256(pk_bytes[0u64..pk_len]))
+    assert std.bytes.eq(spki.spki_pin_sha256(der_buf[0u64..der_len]), std.crypto.sha256(der_buf[0u64..der_len]))
+
+    let re_buf: [u8; 256] = [0u8; 256]
+    let re_len: u64 = spki.encode_into(der_buf[0u64..der_len], mut re_buf)?
+    assert std.bytes.eq(re_buf[0u64..re_len], der_buf[0u64..der_len])
+}
+
+test "property_pbes2_encrypt_decrypt_roundtrip_and_tamper_reject" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let salt_len: u64 = 8u64 + t.pick(9u64)
+    let salt: [u8; 16] = [0u8; 16]
+    fill_tape_bytes(mut t, mut salt, salt_len)
+
+    let iv: [u8; 16] = [0u8; 16]
+    fill_tape_bytes(mut t, mut iv, 16u64)
+
+    let pw_len: u64 = 1u64 + t.pick(24u64)
+    let pw: [u8; 25] = [0u8; 25]
+    fill_tape_bytes(mut t, mut pw, pw_len)
+
+    let variant: u64 = t.pick(4u64)
+    let params: Pbes2Params = match variant {
+        0u64 => Pbes2Params.pbkdf2_sha256_aes256_cbc(4u32, salt[0u64..salt_len], iv)?,
+        1u64 => Pbes2Params.pbkdf2_sha256_aes128_cbc(4u32, salt[0u64..salt_len], iv)?,
+        2u64 => Pbes2Params.pbkdf2_sha512_aes256_cbc(4u32, salt[0u64..salt_len], iv)?,
+        _ => Pbes2Params.pbkdf2_sha512_aes128_cbc(4u32, salt[0u64..salt_len], iv)?,
+    }
+
+    let enc_buf: [u8; 320] = [0u8; 320]
+    let enc_len: u64 = encrypt_private_key_der_with_params_into(
+        params,
+        pw[0u64..pw_len],
+        VEC_ED25519_PRIV_V1_DER,
+        mut enc_buf,
+    )?
+    let parsed: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(enc_buf[0u64..enc_len])?
+    assert parsed.pbes2 == params
+
+    let dec_buf: [u8; 128] = [0u8; 128]
+    let dec_len: u64 = parsed.decrypt_into(enc_buf[0u64..enc_len], pw[0u64..pw_len], mut dec_buf)?
+    assert dec_len == 48u64
+    assert std.bytes.eq(dec_buf[0u64..dec_len], VEC_ED25519_PRIV_V1_DER)
+
+    // Flipping a bit in the last ciphertext byte must never decrypt to the original key
+    enc_buf[enc_len - 1u64] = enc_buf[enc_len - 1u64] ^ 0x80u8
+    let parsed_bad: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(enc_buf[0u64..enc_len])?
+    let dec_res: Result<u64, Error> = try parsed_bad.decrypt_into(enc_buf[0u64..enc_len], pw[0u64..pw_len], mut dec_buf)
+    match dec_res {
+        .Ok(n) => assert !std.bytes.eq(dec_buf[0u64..n], VEC_ED25519_PRIV_V1_DER),
+        .Err(e) => assert e == .DecryptFailed,
+    }
+}
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(256u64)
+    let buf: [u8; 256] = [0u8; 256]
+    fill_tape_bytes(mut t, mut buf, n)
+    let slice: [u8] = buf[0u64..n]
+
+    // Must never trap on arbitrary bytes
+    let checked: u64 = 0u64
+    let r1: Result<PrivateKeyInfoRef, Error> = try parse_private_key_info_ref(slice)
+    if r1.is_ok() || r1.is_err() { checked += 1u64 }
+
+    let r2: Result<SubjectPublicKeyInfoRef, Error> = try parse_spki_ref(slice)
+    if r2.is_ok() || r2.is_err() { checked += 1u64 }
+
+    let r3: Result<EncryptedPrivateKeyInfoRef, Error> = try parse_encrypted_private_key_info_ref(slice)
+    if r3.is_ok() || r3.is_err() { checked += 1u64 }
+
+    let out: [u8; 256] = [0u8; 256]
+    let r4: Result<(Span, u64), Error> = try decode_pem_into(slice, mut out)
+    if r4.is_ok() || r4.is_err() { checked += 1u64 }
+
+    let r5: Result<ObjectIdentifier, Error> = try ObjectIdentifier.parse_bytes(slice)
+    if r5.is_ok() || r5.is_err() { checked += 1u64 }
+
+    assert checked == 5u64
+}

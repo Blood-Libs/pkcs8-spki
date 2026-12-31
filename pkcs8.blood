@@ -1,0 +1,1394 @@
+/// RFC 5208 / RFC 5958 PKCS#8 `Version`, `PrivateKeyInfoRef` / `PrivateKeyInfo`
+/// (`OneAsymmetricKey` v2), RFC 8018 PKCS#5 PBES2 parameters (`PBKDF2`, `scrypt`,
+/// `AES-128/192/256-CBC`), and `EncryptedPrivateKeyInfoRef` / `EncryptedPrivateKeyInfo`.
+namespace pkcs8_spki
+
+// ---------------------------------------------------------------------------
+// PKCS#8 `Version` (RFC 5958 §2)
+// ---------------------------------------------------------------------------
+
+/// Version identifier for PKCS#8 documents (`0` = v1, `1` = v2 `OneAsymmetricKey`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Version {
+    /// PKCS#8 v1 (RFC 5208): no `[1]` `publicKey` field.
+    V1,
+    /// PKCS#8 v2 (RFC 5958 `OneAsymmetricKey`): includes `[1]` `publicKey` field.
+    V2,
+}
+
+@inline(always)
+pub fn Version.to_u8(me: Version) -> u8 {
+    match me {
+        .V1 => 0u8,
+        .V2 => 1u8,
+    }
+}
+
+@inline(always)
+pub fn Version.from_u8(b: u8) -> Version fails { Error } {
+    if b == 0u8 {
+        return .V1
+    }
+    if b == 1u8 {
+        return .V2
+    }
+    fail .InvalidVersion
+}
+
+/// Returns `true` iff this version is `V2` (expected to carry a `[1]` `publicKey`).
+@inline(always)
+pub fn Version.has_public_key(me: Version) -> bool {
+    match me {
+        .V1 => false,
+        .V2 => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PKCS#8 `PrivateKeyInfoRef` & `PrivateKeyInfo`
+// ---------------------------------------------------------------------------
+
+/// Zero-copy PKCS#8 v1 `PrivateKeyInfo` / v2 `OneAsymmetricKey` (RFC 5958 §2):
+/// ```text
+/// OneAsymmetricKey ::= SEQUENCE {
+///     version             Version, -- 0 (v1) or 1 (v2)
+///     privateKeyAlgorithm AlgorithmIdentifier,
+///     privateKey          OCTET STRING,
+///     attributes      [0] IMPLICIT Attributes OPTIONAL,
+///     publicKey       [1] IMPLICIT BIT STRING OPTIONAL -- v2 only
+/// }
+/// ```
+@derive(Eq, Hash, Show)
+pub struct PrivateKeyInfoRef {
+    /// PKCS#8 version (`V1` or `V2`).
+    pub version: Version
+    /// Private key `AlgorithmIdentifier`.
+    pub algorithm: AlgorithmIdentifierRef
+    /// Span of the raw private key bytes inside the `OCTET STRING` value.
+    pub private_key: Span
+    /// Optional `[0]` IMPLICIT `Attributes` value bytes (`0xA0`).
+    pub attributes: Option<Span>
+    /// Optional `[1]` IMPLICIT `publicKey` `BIT STRING` (`0x81`, present iff `version == V2`).
+    pub public_key: Option<BitStringRef>
+}
+
+/// Decodes a DER-encoded PKCS#8 `PrivateKeyInfo` / `OneAsymmetricKey` with zero heap allocations.
+///
+/// Enforces strict `pkcs8 0.11.0` + RFC 5958 semantics:
+/// - Canonical outer `SEQUENCE` with no trailing bytes
+/// - `version` INTEGER must be canonical `0` (`V1`) or `1` (`V2`)
+/// - `privateKeyAlgorithm` is a valid `AlgorithmIdentifier`
+/// - `privateKey` is a canonical `OCTET STRING`
+/// - Optional `[0]` IMPLICIT `attributes` (`0xA0` constructed)
+/// - Optional `[1]` IMPLICIT `publicKey` (`0x81` primitive `BIT STRING`, strict unused bits)
+/// - `version.has_public_key() == public_key.is_some()` (V1 forbids public_key; V2 requires it)
+/// - Any further trailing context-specific extension TLVs (RFC 5958 `...`) are validated & skipped
+pub fn parse_private_key_info_ref(der: [u8]) -> PrivateKeyInfoRef fails { Error } {
+    let (seq, next_outer): (DerTlv, u64) = decode_tlv_at(der, 0u64, der.len())?
+    if seq.tag_byte != TAG_SEQUENCE {
+        fail .InvalidTag
+    }
+    if next_outer != der.len() {
+        fail .TrailingData
+    }
+
+    let cur: u64 = seq.value.start
+    let end: u64 = seq.value.end
+
+    // 1. version INTEGER { v1(0), v2(1) }
+    let (ver_tlv, after_ver): (DerTlv, u64) = decode_tlv_at(der, cur, end)?
+    if ver_tlv.tag_byte != TAG_INTEGER {
+        fail .InvalidTag
+    }
+    let ver_num: u64 = decode_der_u64(der, ver_tlv.value)?
+    if ver_num > 1u64 {
+        fail .InvalidVersion
+    }
+    let version: Version = Version.from_u8(ver_num.to_u8())?
+
+    // 2. privateKeyAlgorithm AlgorithmIdentifier
+    let (algorithm, after_alg): (AlgorithmIdentifierRef, u64) = parse_algorithm_identifier_at(der, after_ver, end)?
+
+    // 3. privateKey OCTET STRING
+    let (pk_tlv, pos): (DerTlv, u64) = decode_tlv_at(der, after_alg, end)?
+    if pk_tlv.tag_byte != TAG_OCTET_STRING {
+        fail .InvalidTag
+    }
+    let private_key: Span = pk_tlv.value
+
+    // 4. Optional [0] IMPLICIT attributes (0xA0)
+    let attributes: Option<Span> = .None
+    if pos < end && der[pos] == TAG_CTX_CONSTRUCTED_0 {
+        let (attr_tlv, after_attr): (DerTlv, u64) = decode_tlv_at(der, pos, end)?
+        attributes = .Some(attr_tlv.value)
+        pos = after_attr
+    }
+
+    // 5. Optional [1] IMPLICIT publicKey BIT STRING (0x81)
+    let public_key: Option<BitStringRef> = .None
+    if pos < end && der[pos] == TAG_CTX_PRIMITIVE_1 {
+        let (pub_tlv, after_pub): (DerTlv, u64) = decode_tlv_at(der, pos, end)?
+        let pk_bs: BitStringRef = decode_bit_string_body(der, pub_tlv.value)?
+        public_key = .Some(pk_bs)
+        pos = after_pub
+    }
+
+    // Match `pkcs8 0.11.0`: V1 forbids public_key, V2 requires public_key
+    match version {
+        .V1 => {
+            if public_key.is_some() {
+                fail .UnexpectedPublicKey
+            }
+        }
+        .V2 => {
+            if public_key.is_none() {
+                fail .MissingPublicKey
+            }
+        }
+    }
+
+    // 6. Validate and skip any trailing RFC 5958 context-specific extension fields
+    while pos < end {
+        let (ext_tlv, after_ext): (DerTlv, u64) = decode_tlv_at(der, pos, end)?
+        if ext_tlv.class != 2u8 || !ext_tlv.constructed {
+            fail .InvalidTag
+        }
+        // EXPLICIT context-specific extension wraps one inner DER TLV
+        let (_, inner_end): (DerTlv, u64) = decode_tlv_at(der, ext_tlv.value.start, ext_tlv.value.end)?
+        if inner_end != ext_tlv.value.end {
+            fail .TrailingData
+        }
+        pos = after_ext
+    }
+
+    PrivateKeyInfoRef {
+        version,
+        algorithm,
+        private_key,
+        attributes,
+        public_key,
+    }
+}
+
+@inline
+pub fn PrivateKeyInfoRef.from_der(der: [u8]) -> PrivateKeyInfoRef fails { Error } {
+    parse_private_key_info_ref(der)?
+}
+
+/// Borrows the raw private key bytes inside the `OCTET STRING`.
+@inline(always)
+pub fn PrivateKeyInfoRef.private_key_bytes(me: PrivateKeyInfoRef, input: [u8]) -> [u8] {
+    me.private_key.slice(input)
+}
+
+/// Computes the exact DER encoded length (preserving `attributes` if `include_attributes` is `true`).
+pub fn PrivateKeyInfoRef.encoded_len_ex(me: PrivateKeyInfoRef, include_attributes: bool) -> u64 fails { Error } {
+    let ver_len: u64 = 3u64 // 02 01 00 or 02 01 01
+    let alg_len: u64 = me.algorithm.encoded_len()?
+    let pk_len: u64 = der_tlv_len(me.private_key.len())?
+    let attr_len: u64 = if include_attributes {
+        match me.attributes {
+            .Some(a) => der_tlv_len(a.len())?,
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let pub_len: u64 = match me.public_key {
+        .Some(pk) => pk.encoded_len()?,
+        .None => 0u64,
+    }
+    der_tlv_len(ver_len + alg_len + pk_len + attr_len + pub_len)?
+}
+
+/// Exact DER encoded length preserving `[0]` `attributes` if present.
+@inline
+pub fn PrivateKeyInfoRef.encoded_len(me: PrivateKeyInfoRef) -> u64 fails { Error } {
+    me.encoded_len_ex(true)?
+}
+
+/// Exact DER encoded length matching `pkcs8 0.11.0`'s `Encode` (omitting `[0]` `attributes`).
+@inline
+pub fn PrivateKeyInfoRef.encoded_len_minimal(me: PrivateKeyInfoRef) -> u64 fails { Error } {
+    me.encoded_len_ex(false)?
+}
+
+priv fn encode_pki_ref_ex(me: PrivateKeyInfoRef, input: [u8], include_attributes: bool, mut out: [u8]) -> u64 fails { Error } {
+    let ver_len: u64 = 3u64
+    let alg_len: u64 = me.algorithm.encoded_len()?
+    let pk_len: u64 = der_tlv_len(me.private_key.len())?
+    let attr_len: u64 = if include_attributes {
+        match me.attributes {
+            .Some(a) => der_tlv_len(a.len())?,
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let pub_len: u64 = match me.public_key {
+        .Some(pk) => pk.encoded_len()?,
+        .None => 0u64,
+    }
+    let body_len: u64 = ver_len + alg_len + pk_len + attr_len + pub_len
+    let p: u64 = write_der_header(mut out, 0u64, TAG_SEQUENCE, body_len)?
+    // Version INTEGER (always 3 bytes: 02 01 00/01)
+    if out.len() < p || out.len() - p < 3u64 {
+        fail .BufferTooSmall
+    }
+    out[p] = TAG_INTEGER
+    out[p + 1u64] = 0x01u8
+    out[p + 2u64] = me.version.to_u8()
+    p += 3u64
+    // AlgorithmIdentifier
+    p = me.algorithm.encode_at(input, mut out, p)?
+    // privateKey OCTET STRING
+    p = write_der_tlv(mut out, p, TAG_OCTET_STRING, me.private_key.slice(input))?
+    // Optional [0] IMPLICIT attributes
+    if include_attributes {
+        if me.attributes is .Some(a) {
+            p = write_der_tlv(mut out, p, TAG_CTX_CONSTRUCTED_0, a.slice(input))?
+        }
+    }
+    // Optional [1] IMPLICIT publicKey BIT STRING
+    if me.public_key is .Some(pk) {
+        p = write_bit_string_tagged(mut out, p, TAG_CTX_PRIMITIVE_1, pk.unused_bits, pk.raw_bytes(input))?
+    }
+    p
+}
+
+/// Encodes this `PrivateKeyInfoRef` into `out[0..]` (preserving `[0]` `attributes`
+/// if present) with zero heap allocations.
+@inline
+pub fn PrivateKeyInfoRef.encode_into(me: PrivateKeyInfoRef, input: [u8], mut out: [u8]) -> u64 fails { Error } {
+    encode_pki_ref_ex(me, input, true, mut out)?
+}
+
+/// Encodes this `PrivateKeyInfoRef` into `out[0..]` omitting `[0]` `attributes`
+/// (exact `pkcs8 0.11.0` `Encode` parity) with zero heap allocations.
+@inline
+pub fn PrivateKeyInfoRef.encode_minimal_into(me: PrivateKeyInfoRef, input: [u8], mut out: [u8]) -> u64 fails { Error } {
+    encode_pki_ref_ex(me, input, false, mut out)?
+}
+
+/// Encodes a PKCS#8 `PrivateKeyInfo` / `OneAsymmetricKey` directly from raw
+/// slices into `out[0..]` with zero heap allocations.
+///
+/// - Pass `param_tlv = []` to omit `AlgorithmIdentifier.parameters`.
+/// - Pass `attributes = []` to omit `[0] IMPLICIT attributes`.
+/// - Pass `has_public_key = false` for PKCS#8 v1, or `true` for PKCS#8 v2 (`OneAsymmetricKey`).
+pub fn encode_private_key_info_into(
+    algorithm_oid: ObjectIdentifier,
+    param_tlv: [u8],
+    private_key: [u8],
+    attributes: [u8],
+    has_public_key: bool,
+    public_key_unused_bits: u8,
+    public_key_bytes: [u8],
+    mut out: [u8],
+) -> u64 fails { Error } {
+    let ver_byte: u8 = if has_public_key { 1u8 } else { 0u8 }
+    let alg_tlv: u64 = der_tlv_len(algorithm_oid.encoded_len() + param_tlv.len())?
+    let pk_tlv: u64 = der_tlv_len(private_key.len())?
+    let attr_tlv: u64 = if !attributes.is_empty() { der_tlv_len(attributes.len())? } else { 0u64 }
+    let pub_tlv: u64 = if has_public_key { der_tlv_len(1u64 + public_key_bytes.len())? } else { 0u64 }
+    let body_len: u64 = 3u64 + alg_tlv + pk_tlv + attr_tlv + pub_tlv
+
+    let p: u64 = write_der_header(mut out, 0u64, TAG_SEQUENCE, body_len)?
+    if out.len() < p || out.len() - p < 3u64 {
+        fail .BufferTooSmall
+    }
+    out[p] = TAG_INTEGER
+    out[p + 1u64] = 0x01u8
+    out[p + 2u64] = ver_byte
+    p += 3u64
+    p = write_algorithm_identifier_parts(mut out, p, algorithm_oid, param_tlv)?
+    p = write_der_tlv(mut out, p, TAG_OCTET_STRING, private_key)?
+    if !attributes.is_empty() {
+        p = write_der_tlv(mut out, p, TAG_CTX_CONSTRUCTED_0, attributes)?
+    }
+    if has_public_key {
+        p = write_bit_string_tagged(mut out, p, TAG_CTX_PRIMITIVE_1, public_key_unused_bits, public_key_bytes)?
+    }
+    p
+}
+
+/// Encodes this `PrivateKeyInfoRef` to a `SecretDocument` (preserving attributes if present).
+pub fn PrivateKeyInfoRef.to_der(me: PrivateKeyInfoRef, input: [u8]) -> SecretDocument fails { Error } {
+    let total: u64 = me.encoded_len()?
+    let v: Vec<u8> = Vec.filled(total, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut v, 0u64, total)
+    let written: u64 = me.encode_into(input, mut dst)?
+    v.truncate(written)
+    SecretDocument { der_bytes: v }
+}
+
+/// Encodes this `PrivateKeyInfoRef` as PEM (`-----BEGIN PRIVATE KEY-----`).
+pub fn PrivateKeyInfoRef.to_pem(me: PrivateKeyInfoRef, input: [u8], line_ending: LineEnding) -> str fails { Error } {
+    let doc: SecretDocument = me.to_der(input)?
+    defer doc.zeroize()
+    doc.to_pem(PEM_LABEL_PRIVATE_KEY, line_ending)?
+}
+
+/// Encrypts this `PrivateKeyInfoRef` using PBES2 `params` and `password`,
+/// writing the DER-encoded `EncryptedPrivateKeyInfo` directly into `out[0..]`
+/// using caller-provided scratch buffer `plain_scratch` (0 heap allocations for PBKDF2!).
+pub fn PrivateKeyInfoRef.encrypt_with_params_into(
+    me: PrivateKeyInfoRef,
+    input: [u8],
+    params: Pbes2Params,
+    password: [u8],
+    mut plain_scratch: [u8],
+    mut out: [u8],
+) -> u64 fails { Error } {
+    let pt_len: u64 = me.encode_into(input, mut plain_scratch)?
+    defer std.mem.volatile_zero(mut plain_scratch[0u64..pt_len])
+    encrypt_private_key_der_with_params_into(params, password, plain_scratch[0u64..pt_len], mut out)?
+}
+
+/// Encrypts this `PrivateKeyInfoRef` using PBES2 `params` and `password`,
+/// returning a DER-encoded `EncryptedPrivateKeyInfo` inside a `SecretDocument`.
+pub fn PrivateKeyInfoRef.encrypt_with_params(
+    me: PrivateKeyInfoRef,
+    input: [u8],
+    params: Pbes2Params,
+    password: [u8],
+) -> SecretDocument fails { Error } {
+    let plain: SecretDocument = me.to_der(input)?
+    defer plain.zeroize()
+    encrypt_private_key_der_with_params(params, password, plain.as_bytes())?
+}
+
+/// Converts this borrowed `PrivateKeyInfoRef` into an owned `PrivateKeyInfo`.
+pub fn PrivateKeyInfoRef.to_owned(me: PrivateKeyInfoRef, input: [u8]) -> PrivateKeyInfo {
+    let attrs: Option<Vec<u8>> = match me.attributes {
+        .Some(a) => .Some(a.to_vec(input)),
+        .None => .None,
+    }
+    let pubk: Option<BitString> = match me.public_key {
+        .Some(pk) => .Some(pk.to_owned(input)),
+        .None => .None,
+    }
+    PrivateKeyInfo {
+        algorithm: me.algorithm.to_owned(input),
+        private_key: me.private_key.to_vec(input),
+        attributes: attrs,
+        public_key: pubk,
+    }
+}
+
+/// Owned PKCS#8 `PrivateKeyInfo` / `OneAsymmetricKey` with constant-time
+/// equality (`ct_eq`) and volatile zeroization (`zeroize`).
+pub struct PrivateKeyInfo {
+    pub algorithm: AlgorithmIdentifier
+    pub private_key: Vec<u8>
+    pub attributes: Option<Vec<u8>>
+    pub public_key: Option<BitString>
+}
+
+impl std.Show for PrivateKeyInfo {
+    fn show(_x: Self, mut s: str) {
+        s.push("PrivateKeyInfo(<REDACTED>)")
+    }
+}
+
+pub fn PrivateKeyInfo.new(move algorithm: AlgorithmIdentifier, private_key_bytes: [u8]) -> PrivateKeyInfo {
+    let n: u64 = private_key_bytes.len()
+    let v: Vec<u8> = Vec.filled(n, 0u8)
+    if n > 0u64 {
+        let dst: [u8] = Vec.slice_mut<u8>(mut v, 0u64, n)
+        let _ = std.slice.copy_bytes(mut dst, private_key_bytes)
+    }
+    PrivateKeyInfo {
+        algorithm,
+        private_key: v,
+        attributes: .None,
+        public_key: .None,
+    }
+}
+
+/// Creates a PKCS#8 v2 `OneAsymmetricKey` with an attached `public_key`.
+pub fn PrivateKeyInfo.new_v2(
+    move algorithm: AlgorithmIdentifier,
+    private_key_bytes: [u8],
+    move public_key: BitString,
+) -> PrivateKeyInfo {
+    let pk: PrivateKeyInfo = PrivateKeyInfo.new(move algorithm, private_key_bytes)
+    pk.public_key = .Some(public_key)
+    pk
+}
+
+/// Returns `Version.V2` if `public_key` is present, otherwise `Version.V1`.
+@inline(always)
+pub fn PrivateKeyInfo.version(me: PrivateKeyInfo) -> Version {
+    if me.public_key.is_some() { .V2 } else { .V1 }
+}
+
+/// Constant-time equality over `private_key` plus structural equality of public metadata.
+pub fn PrivateKeyInfo.ct_eq(a: PrivateKeyInfo, b: PrivateKeyInfo) -> bool {
+    let meta_eq: bool = a.algorithm == b.algorithm && a.attributes == b.attributes && a.public_key == b.public_key
+    let key_eq: bool = std.crypto.ct_eq(a.private_key.view_of(), b.private_key.view_of())
+    meta_eq && key_eq
+}
+
+/// Volatile-zeroes `private_key` bytes in place via `std.mem.volatile_zero_slice`.
+pub fn PrivateKeyInfo.zeroize(mut me: PrivateKeyInfo) {
+    let n: u64 = me.private_key.len()
+    if n > 0u64 {
+        let s: [u8] = Vec.slice_mut<u8>(mut me.private_key, 0u64, n)
+        std.mem.volatile_zero_slice(mut s)
+    }
+    me.private_key.clear()
+}
+
+pub fn PrivateKeyInfo.from_der(der: [u8]) -> PrivateKeyInfo fails { Error } {
+    let r: PrivateKeyInfoRef = parse_private_key_info_ref(der)?
+    r.to_owned(der)
+}
+
+/// Decodes a PEM-encoded PKCS#8 private key (`-----BEGIN PRIVATE KEY-----`).
+pub fn PrivateKeyInfo.from_pem(pem: str) -> PrivateKeyInfo fails { Error } {
+    let (label, der): (str, Vec<u8>) = decode_pem(pem)?
+    defer {
+        let n: u64 = der.len()
+        if n > 0u64 {
+            let s: [u8] = Vec.slice_mut<u8>(mut der, 0u64, n)
+            std.mem.volatile_zero_slice(mut s)
+        }
+    }
+    if label != PEM_LABEL_PRIVATE_KEY {
+        fail .PemUnexpectedLabel
+    }
+    PrivateKeyInfo.from_der(der.view_of())?
+}
+
+/// Decodes and decrypts a DER-encoded `EncryptedPrivateKeyInfo` into `PrivateKeyInfo`.
+pub fn PrivateKeyInfo.from_encrypted_der(der: [u8], password: [u8]) -> PrivateKeyInfo fails { Error } {
+    let enc: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(der)?
+    let doc: SecretDocument = enc.decrypt(der, password)?
+    defer doc.zeroize()
+    PrivateKeyInfo.from_der(doc.as_bytes())?
+}
+
+/// Decodes and decrypts a PEM-encoded `EncryptedPrivateKeyInfo` (`-----BEGIN ENCRYPTED PRIVATE KEY-----`).
+pub fn PrivateKeyInfo.from_encrypted_pem(pem: str, password: [u8]) -> PrivateKeyInfo fails { Error } {
+    let (label, der): (str, Vec<u8>) = decode_pem(pem)?
+    if label != PEM_LABEL_ENCRYPTED_PRIVATE_KEY {
+        fail .PemUnexpectedLabel
+    }
+    PrivateKeyInfo.from_encrypted_der(der.view_of(), password)?
+}
+
+pub fn PrivateKeyInfo.encoded_len(me: PrivateKeyInfo) -> u64 fails { Error } {
+    let alg_len: u64 = me.algorithm.encoded_len()?
+    let pk_len: u64 = der_tlv_len(me.private_key.len())?
+    let attr_len: u64 = match me.attributes {
+        .Some(a) => der_tlv_len(a.len())?,
+        .None => 0u64,
+    }
+    let pub_len: u64 = match me.public_key {
+        .Some(pk) => pk.encoded_len()?,
+        .None => 0u64,
+    }
+    der_tlv_len(3u64 + alg_len + pk_len + attr_len + pub_len)?
+}
+
+pub fn PrivateKeyInfo.encode_into(me: PrivateKeyInfo, mut out: [u8]) -> u64 fails { Error } {
+    let alg_len: u64 = me.algorithm.encoded_len()?
+    let pk_len: u64 = der_tlv_len(me.private_key.len())?
+    let attr_len: u64 = match me.attributes {
+        .Some(a) => der_tlv_len(a.len())?,
+        .None => 0u64,
+    }
+    let pub_len: u64 = match me.public_key {
+        .Some(pk) => pk.encoded_len()?,
+        .None => 0u64,
+    }
+    let p: u64 = write_der_header(mut out, 0u64, TAG_SEQUENCE, 3u64 + alg_len + pk_len + attr_len + pub_len)?
+    if out.len() < p || out.len() - p < 3u64 {
+        fail .BufferTooSmall
+    }
+    out[p] = TAG_INTEGER
+    out[p + 1u64] = 0x01u8
+    out[p + 2u64] = me.version().to_u8()
+    p += 3u64
+    p = me.algorithm.encode_at(mut out, p)?
+    p = write_der_tlv(mut out, p, TAG_OCTET_STRING, me.private_key.view_of())?
+    if me.attributes is .Some(a) {
+        p = write_der_tlv(mut out, p, TAG_CTX_CONSTRUCTED_0, a.view_of())?
+    }
+    if me.public_key is .Some(pk) {
+        p = write_bit_string_tagged(mut out, p, TAG_CTX_PRIMITIVE_1, pk.unused_bits, pk.raw_bytes())?
+    }
+    p
+}
+
+pub fn PrivateKeyInfo.to_der(me: PrivateKeyInfo) -> SecretDocument fails { Error } {
+    let total: u64 = me.encoded_len()?
+    let v: Vec<u8> = Vec.filled(total, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut v, 0u64, total)
+    let written: u64 = me.encode_into(mut dst)?
+    v.truncate(written)
+    SecretDocument { der_bytes: v }
+}
+
+pub fn PrivateKeyInfo.to_pem(me: PrivateKeyInfo, line_ending: LineEnding) -> str fails { Error } {
+    let doc: SecretDocument = me.to_der()?
+    defer doc.zeroize()
+    doc.to_pem(PEM_LABEL_PRIVATE_KEY, line_ending)?
+}
+
+/// Encrypts this `PrivateKeyInfo` using PBES2 (`params`) and `password`,
+/// returning a DER-encoded `EncryptedPrivateKeyInfo` inside a `SecretDocument`.
+pub fn PrivateKeyInfo.encrypt_with_params(me: PrivateKeyInfo, params: Pbes2Params, password: [u8]) -> SecretDocument fails { Error } {
+    let plain: SecretDocument = me.to_der()?
+    defer plain.zeroize()
+    encrypt_private_key_der_with_params(params, password, plain.as_bytes())?
+}
+
+/// Encrypts this `PrivateKeyInfo` and encodes the resulting `EncryptedPrivateKeyInfo` as PEM.
+pub fn PrivateKeyInfo.to_encrypted_pem(
+    me: PrivateKeyInfo,
+    params: Pbes2Params,
+    password: [u8],
+    line_ending: LineEnding,
+) -> str fails { Error } {
+    let enc_doc: SecretDocument = me.encrypt_with_params(params, password)?
+    defer enc_doc.zeroize()
+    enc_doc.to_pem(PEM_LABEL_ENCRYPTED_PRIVATE_KEY, line_ending)?
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8018 PKCS#5 PBES2 Parameters (`PBKDF2` / `scrypt` + `AES-128/192/256-CBC`)
+// ---------------------------------------------------------------------------
+
+/// Maximum stack-stored KDF salt length in bytes (`64` bytes covers all standard 8-32B salts).
+pub const MAX_PBES2_SALT_LEN: u64 = 64u64
+
+/// PBKDF2 pseudorandom function (RFC 8018 §B.1).
+@derive(Copy, Eq, Hash, Show)
+pub enum Pbkdf2Prf {
+    /// `id-hmacWithSHA1` (`1.2.840.113549.2.7`, RFC 8018 default; omitted in DER).
+    HmacWithSha1,
+    /// `id-hmacWithSHA256` (`1.2.840.113549.2.9`).
+    HmacWithSha256,
+    /// `id-hmacWithSHA384` (`1.2.840.113549.2.10`).
+    HmacWithSha384,
+    /// `id-hmacWithSHA512` (`1.2.840.113549.2.11`).
+    HmacWithSha512,
+}
+
+@inline(always)
+pub fn Pbkdf2Prf.oid(me: Pbkdf2Prf) -> ObjectIdentifier {
+    match me {
+        .HmacWithSha1 => OID_HMAC_WITH_SHA1,
+        .HmacWithSha256 => OID_HMAC_WITH_SHA256,
+        .HmacWithSha384 => OID_HMAC_WITH_SHA384,
+        .HmacWithSha512 => OID_HMAC_WITH_SHA512,
+    }
+}
+
+/// Zero-allocation stack representation of RFC 8018 §A.2 `PBKDF2-params`.
+@derive(Eq, Hash, Show)
+pub struct Pbkdf2Params {
+    priv salt_buf: [u8; 64]
+    priv salt_len: u8
+    pub iteration_count: u32
+    pub key_length: Option<u32>
+    pub prf: Pbkdf2Prf
+}
+
+pub fn Pbkdf2Params.new(
+    salt: [u8],
+    iteration_count: u32,
+    key_length: Option<u32>,
+    prf: Pbkdf2Prf,
+) -> Pbkdf2Params fails { Error } {
+    let slen: u64 = salt.len()
+    if slen == 0u64 || slen > MAX_PBES2_SALT_LEN {
+        fail .InvalidSalt
+    }
+    if iteration_count == 0u32 {
+        fail .InvalidIterations
+    }
+    if key_length is .Some(kl) {
+        if kl == 0u32 {
+            fail .InvalidKeyLength
+        }
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut buf[0u64..slen], salt)
+    Pbkdf2Params {
+        salt_buf: buf,
+        salt_len: slen.to_u8(),
+        iteration_count,
+        key_length,
+        prf,
+    }
+}
+
+@inline(always)
+pub fn Pbkdf2Params.salt(me: Pbkdf2Params) -> [u8] {
+    me.salt_buf[0u64..me.salt_len.to_u64()]
+}
+
+/// Zero-allocation stack representation of RFC 7914 §7 `scrypt-params`.
+@derive(Eq, Hash, Show)
+pub struct ScryptKdfParams {
+    priv salt_buf: [u8; 64]
+    priv salt_len: u8
+    pub log_n: u8
+    pub r: u32
+    pub p: u32
+    pub key_length: Option<u32>
+}
+
+pub fn ScryptKdfParams.new(
+    salt: [u8],
+    log_n: u8,
+    r: u32,
+    p: u32,
+    key_length: Option<u32>,
+) -> ScryptKdfParams fails { Error } {
+    let slen: u64 = salt.len()
+    if slen == 0u64 || slen > MAX_PBES2_SALT_LEN {
+        fail .InvalidSalt
+    }
+    // Validate scrypt bounds against `std.crypto.ScryptParams`
+    let _ = std.crypto.ScryptParams.new(log_n, r, p) catch {
+        _err => fail .InvalidParameters
+    }
+    if key_length is .Some(kl) {
+        if kl == 0u32 {
+            fail .InvalidKeyLength
+        }
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = std.slice.copy_bytes(mut buf[0u64..slen], salt)
+    ScryptKdfParams {
+        salt_buf: buf,
+        salt_len: slen.to_u8(),
+        log_n,
+        r,
+        p,
+        key_length,
+    }
+}
+
+@inline(always)
+pub fn ScryptKdfParams.salt(me: ScryptKdfParams) -> [u8] {
+    me.salt_buf[0u64..me.salt_len.to_u64()]
+}
+
+/// Key derivation function inside `PBES2-params`.
+@derive(Eq, Hash, Show)
+pub enum Pbes2Kdf {
+    Pbkdf2(Pbkdf2Params),
+    Scrypt(ScryptKdfParams),
+}
+
+/// Symmetric cipher scheme inside `PBES2-params`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Pbes2Cipher {
+    Aes128Cbc([u8; 16]),
+    Aes192Cbc([u8; 16]),
+    Aes256Cbc([u8; 16]),
+}
+
+@inline(always)
+pub fn Pbes2Cipher.oid(me: Pbes2Cipher) -> ObjectIdentifier {
+    match me {
+        .Aes128Cbc(_) => OID_AES128_CBC,
+        .Aes192Cbc(_) => OID_AES192_CBC,
+        .Aes256Cbc(_) => OID_AES256_CBC,
+    }
+}
+
+@inline(always)
+pub fn Pbes2Cipher.key_len(me: Pbes2Cipher) -> u64 {
+    match me {
+        .Aes128Cbc(_) => 16u64,
+        .Aes192Cbc(_) => 24u64,
+        .Aes256Cbc(_) => 32u64,
+    }
+}
+
+@inline(always)
+pub fn Pbes2Cipher.iv(me: Pbes2Cipher) -> [u8; 16] {
+    match me {
+        .Aes128Cbc(iv) => iv,
+        .Aes192Cbc(iv) => iv,
+        .Aes256Cbc(iv) => iv,
+    }
+}
+
+/// Complete RFC 8018 §6.2 PBES2 encryption parameters (KDF + symmetric cipher).
+@derive(Eq, Hash, Show)
+pub struct Pbes2Params {
+    pub kdf: Pbes2Kdf
+    pub cipher: Pbes2Cipher
+}
+
+pub fn Pbes2Params.pbkdf2_sha256_aes256_cbc(iterations: u32, salt: [u8], iv: [u8; 16]) -> Pbes2Params fails { Error } {
+    let kdf: Pbkdf2Params = Pbkdf2Params.new(salt, iterations, .None, .HmacWithSha256)?
+    Pbes2Params { kdf: .Pbkdf2(kdf), cipher: .Aes256Cbc(iv) }
+}
+
+pub fn Pbes2Params.pbkdf2_sha256_aes128_cbc(iterations: u32, salt: [u8], iv: [u8; 16]) -> Pbes2Params fails { Error } {
+    let kdf: Pbkdf2Params = Pbkdf2Params.new(salt, iterations, .None, .HmacWithSha256)?
+    Pbes2Params { kdf: .Pbkdf2(kdf), cipher: .Aes128Cbc(iv) }
+}
+
+pub fn Pbes2Params.pbkdf2_sha512_aes256_cbc(iterations: u32, salt: [u8], iv: [u8; 16]) -> Pbes2Params fails { Error } {
+    let kdf: Pbkdf2Params = Pbkdf2Params.new(salt, iterations, .None, .HmacWithSha512)?
+    Pbes2Params { kdf: .Pbkdf2(kdf), cipher: .Aes256Cbc(iv) }
+}
+
+pub fn Pbes2Params.pbkdf2_sha512_aes128_cbc(iterations: u32, salt: [u8], iv: [u8; 16]) -> Pbes2Params fails { Error } {
+    let kdf: Pbkdf2Params = Pbkdf2Params.new(salt, iterations, .None, .HmacWithSha512)?
+    Pbes2Params { kdf: .Pbkdf2(kdf), cipher: .Aes128Cbc(iv) }
+}
+
+pub fn Pbes2Params.pbkdf2_sha384_aes256_cbc(iterations: u32, salt: [u8], iv: [u8; 16]) -> Pbes2Params fails { Error } {
+    let kdf: Pbkdf2Params = Pbkdf2Params.new(salt, iterations, .None, .HmacWithSha384)?
+    Pbes2Params { kdf: .Pbkdf2(kdf), cipher: .Aes256Cbc(iv) }
+}
+
+pub fn Pbes2Params.pbkdf2_sha1_aes128_cbc(iterations: u32, salt: [u8], iv: [u8; 16]) -> Pbes2Params fails { Error } {
+    let kdf: Pbkdf2Params = Pbkdf2Params.new(salt, iterations, .None, .HmacWithSha1)?
+    Pbes2Params { kdf: .Pbkdf2(kdf), cipher: .Aes128Cbc(iv) }
+}
+
+pub fn Pbes2Params.scrypt_aes256_cbc(log_n: u8, r: u32, p: u32, salt: [u8], iv: [u8; 16]) -> Pbes2Params fails { Error } {
+    let kdf: ScryptKdfParams = ScryptKdfParams.new(salt, log_n, r, p, .None)?
+    Pbes2Params { kdf: .Scrypt(kdf), cipher: .Aes256Cbc(iv) }
+}
+
+/// Computes `log2(n)` if `n` is an exact power of two `>= 2` and `<= 2^22`, else fails.
+priv fn scrypt_cost_to_log_n(cost: u64) -> u8 fails { Error } {
+    if cost < 2u64 || (cost & (cost - 1u64)) != 0u64 {
+        fail .InvalidParameters
+    }
+    let log_n: u8 = 0u8
+    let v: u64 = cost
+    while v > 1u64 {
+        v = v >> 1u64
+        log_n += 1u8
+    }
+    if log_n > 22u8 {
+        fail .InvalidParameters
+    }
+    log_n
+}
+
+priv fn parse_pbkdf2_params(data: [u8], span: Span) -> Pbkdf2Params fails { Error } {
+    let (seq, end_check): (DerTlv, u64) = decode_tlv_at(data, span.start, span.end)?
+    if seq.tag_byte != TAG_SEQUENCE || end_check != span.end {
+        fail .InvalidParameters
+    }
+    let cur: u64 = seq.value.start
+    let end: u64 = seq.value.end
+
+    // 1. salt OCTET STRING
+    let (salt_tlv, after_salt): (DerTlv, u64) = decode_tlv_at(data, cur, end)?
+    if salt_tlv.tag_byte != TAG_OCTET_STRING {
+        fail .InvalidSalt
+    }
+    let salt_bytes: [u8] = salt_tlv.value.slice(data)
+
+    // 2. iterationCount INTEGER
+    let (iter_tlv, pos): (DerTlv, u64) = decode_tlv_at(data, after_salt, end)?
+    if iter_tlv.tag_byte != TAG_INTEGER {
+        fail .InvalidIterations
+    }
+    let iter_count: u32 = decode_der_u32(data, iter_tlv.value)?
+
+    // 3. Optional keyLength INTEGER
+    let key_len: Option<u32> = .None
+    if pos < end && data[pos] == TAG_INTEGER {
+        let (kl_tlv, after_kl): (DerTlv, u64) = decode_tlv_at(data, pos, end)?
+        let kl: u32 = decode_der_u32(data, kl_tlv.value)?
+        if kl == 0u32 {
+            fail .InvalidKeyLength
+        }
+        key_len = .Some(kl)
+        pos = after_kl
+    }
+
+    // 4. Optional prf AlgorithmIdentifier (DEFAULT id-hmacWithSHA1)
+    let prf: Pbkdf2Prf = .HmacWithSha1
+    if pos < end {
+        let (prf_alg, after_prf): (AlgorithmIdentifierRef, u64) = parse_algorithm_identifier_at(data, pos, end)?
+        if after_prf != end {
+            fail .TrailingData
+        }
+        // Per RFC 8018, HMAC PRF parameters must be NULL or omitted
+        if prf_alg.parameters is .Some(p) {
+            if !p.is_null() {
+                fail .ParametersMalformed
+            }
+        }
+        if prf_alg.oid == OID_HMAC_WITH_SHA1 {
+            prf = .HmacWithSha1
+        } else if prf_alg.oid == OID_HMAC_WITH_SHA256 {
+            prf = .HmacWithSha256
+        } else if prf_alg.oid == OID_HMAC_WITH_SHA384 {
+            prf = .HmacWithSha384
+        } else if prf_alg.oid == OID_HMAC_WITH_SHA512 {
+            prf = .HmacWithSha512
+        } else {
+            fail .UnsupportedPrf
+        }
+    }
+
+    Pbkdf2Params.new(salt_bytes, iter_count, key_len, prf)?
+}
+
+priv fn parse_scrypt_params(data: [u8], span: Span) -> ScryptKdfParams fails { Error } {
+    let (seq, end_check): (DerTlv, u64) = decode_tlv_at(data, span.start, span.end)?
+    if seq.tag_byte != TAG_SEQUENCE || end_check != span.end {
+        fail .InvalidParameters
+    }
+    let cur: u64 = seq.value.start
+    let end: u64 = seq.value.end
+
+    let (salt_tlv, p1): (DerTlv, u64) = decode_tlv_at(data, cur, end)?
+    if salt_tlv.tag_byte != TAG_OCTET_STRING {
+        fail .InvalidSalt
+    }
+    let (cost_tlv, p2): (DerTlv, u64) = decode_tlv_at(data, p1, end)?
+    if cost_tlv.tag_byte != TAG_INTEGER {
+        fail .InvalidParameters
+    }
+    let cost: u64 = decode_der_u64(data, cost_tlv.value)?
+    let log_n: u8 = scrypt_cost_to_log_n(cost)?
+
+    let (r_tlv, p3): (DerTlv, u64) = decode_tlv_at(data, p2, end)?
+    if r_tlv.tag_byte != TAG_INTEGER {
+        fail .InvalidParameters
+    }
+    let r: u32 = decode_der_u32(data, r_tlv.value)?
+
+    let (p_tlv, p4): (DerTlv, u64) = decode_tlv_at(data, p3, end)?
+    if p_tlv.tag_byte != TAG_INTEGER {
+        fail .InvalidParameters
+    }
+    let par: u32 = decode_der_u32(data, p_tlv.value)?
+
+    let key_len: Option<u32> = .None
+    if p4 < end {
+        let (kl_tlv, p5): (DerTlv, u64) = decode_tlv_at(data, p4, end)?
+        if kl_tlv.tag_byte != TAG_INTEGER || p5 != end {
+            fail .InvalidParameters
+        }
+        key_len = .Some(decode_der_u32(data, kl_tlv.value)?)
+    }
+
+    ScryptKdfParams.new(salt_tlv.value.slice(data), log_n, r, par, key_len)?
+}
+
+/// Parses a `PBES2-params` DER TLV from `alg.parameters` (verifying `alg.oid == OID_PBES2`).
+pub fn parse_pbes2_from_algorithm(alg: AlgorithmIdentifierRef, data: [u8]) -> Pbes2Params fails { Error } {
+    if alg.oid != OID_PBES2 {
+        fail .UnsupportedAlgorithm
+    }
+    let .Some(param_any) = alg.parameters else {
+        fail .ParametersMalformed
+    }
+    if param_any.tag_byte != TAG_SEQUENCE {
+        fail .ParametersMalformed
+    }
+    let cur: u64 = param_any.value.start
+    let end: u64 = param_any.value.end
+
+    // 1. keyDerivationFunc AlgorithmIdentifier
+    let (kdf_alg, after_kdf): (AlgorithmIdentifierRef, u64) = parse_algorithm_identifier_at(data, cur, end)?
+    let .Some(kdf_param) = kdf_alg.parameters else {
+        fail .InvalidParameters
+    }
+    let kdf: Pbes2Kdf = if kdf_alg.oid == OID_PBKDF2 {
+        .Pbkdf2(parse_pbkdf2_params(data, kdf_param.tlv)?)
+    } else if kdf_alg.oid == OID_SCRYPT {
+        .Scrypt(parse_scrypt_params(data, kdf_param.tlv)?)
+    } else {
+        fail .UnsupportedKdf
+    }
+
+    // 2. encryptionScheme AlgorithmIdentifier
+    let (enc_alg, after_enc): (AlgorithmIdentifierRef, u64) = parse_algorithm_identifier_at(data, after_kdf, end)?
+    if after_enc != end {
+        fail .TrailingData
+    }
+    let .Some(iv_any) = enc_alg.parameters else {
+        fail .InvalidIv
+    }
+    if iv_any.tag_byte != TAG_OCTET_STRING || iv_any.value.len() != 16u64 {
+        fail .InvalidIv
+    }
+    let iv: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut iv, iv_any.value.slice(data))
+
+    let cipher: Pbes2Cipher = if enc_alg.oid == OID_AES128_CBC {
+        .Aes128Cbc(iv)
+    } else if enc_alg.oid == OID_AES192_CBC {
+        .Aes192Cbc(iv)
+    } else if enc_alg.oid == OID_AES256_CBC {
+        .Aes256Cbc(iv)
+    } else {
+        fail .UnsupportedCipher
+    }
+
+    Pbes2Params { kdf, cipher }
+}
+
+// --- PBES2 DER Encoding (Canonical RFC 8018 / OpenSSL / `pkcs5 0.8` Parity) ---
+
+priv fn pbkdf2_prf_alg_len(prf: Pbkdf2Prf) -> u64 fails { Error } {
+    match prf {
+        // Default PRF is omitted in canonical DER (RFC 8018 §A.2)
+        .HmacWithSha1 => 0u64,
+        _ => {
+            // SEQUENCE { OID, NULL }
+            der_tlv_len(prf.oid().encoded_len() + 2u64)?
+        }
+    }
+}
+
+priv fn pbkdf2_params_body_len(p: Pbkdf2Params) -> u64 fails { Error } {
+    let salt_tlv: u64 = der_tlv_len(p.salt_len.to_u64())?
+    let iter_tlv: u64 = der_u64_tlv_len(p.iteration_count.to_u64())
+    let kl_tlv: u64 = match p.key_length {
+        .Some(kl) => der_u64_tlv_len(kl.to_u64()),
+        .None => 0u64,
+    }
+    let prf_tlv: u64 = pbkdf2_prf_alg_len(p.prf)?
+    salt_tlv + iter_tlv + kl_tlv + prf_tlv
+}
+
+priv fn scrypt_params_body_len(p: ScryptKdfParams) -> u64 fails { Error } {
+    let salt_tlv: u64 = der_tlv_len(p.salt_len.to_u64())?
+    let cost: u64 = 1u64 << p.log_n.to_u64()
+    let cost_tlv: u64 = der_u64_tlv_len(cost)
+    let r_tlv: u64 = der_u64_tlv_len(p.r.to_u64())
+    let par_tlv: u64 = der_u64_tlv_len(p.p.to_u64())
+    let kl_tlv: u64 = match p.key_length {
+        .Some(kl) => der_u64_tlv_len(kl.to_u64()),
+        .None => 0u64,
+    }
+    salt_tlv + cost_tlv + r_tlv + par_tlv + kl_tlv
+}
+
+priv fn pbes2_kdf_alg_tlv_len(kdf: Pbes2Kdf) -> u64 fails { Error } {
+    match kdf {
+        .Pbkdf2(p) => {
+            let p_tlv: u64 = der_tlv_len(pbkdf2_params_body_len(p)?)?
+            der_tlv_len(OID_PBKDF2.encoded_len() + p_tlv)?
+        }
+        .Scrypt(s) => {
+            let s_tlv: u64 = der_tlv_len(scrypt_params_body_len(s)?)?
+            der_tlv_len(OID_SCRYPT.encoded_len() + s_tlv)?
+        }
+    }
+}
+
+priv fn pbes2_cipher_alg_tlv_len(c: Pbes2Cipher) -> u64 fails { Error } {
+    // SEQUENCE { OID (11 bytes), OCTET STRING (18 bytes) }
+    der_tlv_len(c.oid().encoded_len() + 18u64)?
+}
+
+/// Encoded DER TLV byte length of the full PBES2 `EncryptionAlgorithmIdentifier`.
+pub fn Pbes2Params.encoded_alg_len(me: Pbes2Params) -> u64 fails { Error } {
+    let kdf_tlv: u64 = pbes2_kdf_alg_tlv_len(me.kdf)?
+    let enc_tlv: u64 = pbes2_cipher_alg_tlv_len(me.cipher)?
+    let pbes2_params_tlv: u64 = der_tlv_len(kdf_tlv + enc_tlv)?
+    der_tlv_len(OID_PBES2.encoded_len() + pbes2_params_tlv)?
+}
+
+/// Writes the canonical DER `EncryptionAlgorithmIdentifier` for `me` at `out[pos..]`.
+pub fn Pbes2Params.encode_alg_at(me: Pbes2Params, mut out: [u8], pos: u64) -> u64 fails { Error } {
+    let kdf_tlv: u64 = pbes2_kdf_alg_tlv_len(me.kdf)?
+    let enc_tlv: u64 = pbes2_cipher_alg_tlv_len(me.cipher)?
+    let params_body: u64 = kdf_tlv + enc_tlv
+    let params_tlv: u64 = der_tlv_len(params_body)?
+    let alg_body: u64 = OID_PBES2.encoded_len() + params_tlv
+
+    let p: u64 = write_der_header(mut out, pos, TAG_SEQUENCE, alg_body)?
+    p = OID_PBES2.encode_tlv_into(mut out, p)?
+    p = write_der_header(mut out, p, TAG_SEQUENCE, params_body)?
+
+    // keyDerivationFunc AlgorithmIdentifier
+    match me.kdf {
+        .Pbkdf2(kp) => {
+            let kp_body: u64 = pbkdf2_params_body_len(kp)?
+            let kp_tlv: u64 = der_tlv_len(kp_body)?
+            p = write_der_header(mut out, p, TAG_SEQUENCE, OID_PBKDF2.encoded_len() + kp_tlv)?
+            p = OID_PBKDF2.encode_tlv_into(mut out, p)?
+            p = write_der_header(mut out, p, TAG_SEQUENCE, kp_body)?
+            p = write_der_tlv(mut out, p, TAG_OCTET_STRING, kp.salt())?
+            p = write_der_u64(mut out, p, kp.iteration_count.to_u64())?
+            if kp.key_length is .Some(kl) {
+                p = write_der_u64(mut out, p, kl.to_u64())?
+            }
+            if kp.prf != .HmacWithSha1 {
+                let prf_oid: ObjectIdentifier = kp.prf.oid()
+                p = write_der_header(mut out, p, TAG_SEQUENCE, prf_oid.encoded_len() + 2u64)?
+                p = prf_oid.encode_tlv_into(mut out, p)?
+                p = write_der_header(mut out, p, TAG_NULL, 0u64)?
+            }
+        }
+        .Scrypt(sp) => {
+            let sp_body: u64 = scrypt_params_body_len(sp)?
+            let sp_tlv: u64 = der_tlv_len(sp_body)?
+            p = write_der_header(mut out, p, TAG_SEQUENCE, OID_SCRYPT.encoded_len() + sp_tlv)?
+            p = OID_SCRYPT.encode_tlv_into(mut out, p)?
+            p = write_der_header(mut out, p, TAG_SEQUENCE, sp_body)?
+            p = write_der_tlv(mut out, p, TAG_OCTET_STRING, sp.salt())?
+            p = write_der_u64(mut out, p, 1u64 << sp.log_n.to_u64())?
+            p = write_der_u64(mut out, p, sp.r.to_u64())?
+            p = write_der_u64(mut out, p, sp.p.to_u64())?
+            if sp.key_length is .Some(kl) {
+                p = write_der_u64(mut out, p, kl.to_u64())?
+            }
+        }
+    }
+
+    // encryptionScheme AlgorithmIdentifier
+    let c_oid: ObjectIdentifier = me.cipher.oid()
+    let iv: [u8; 16] = me.cipher.iv()
+    p = write_der_header(mut out, p, TAG_SEQUENCE, c_oid.encoded_len() + 18u64)?
+    p = c_oid.encode_tlv_into(mut out, p)?
+    p = write_der_tlv(mut out, p, TAG_OCTET_STRING, iv)?
+    p
+}
+
+/// Derives the symmetric encryption key for `me` from `password` directly into `key_out[0..key_len]`.
+/// Zero heap allocations for all PBKDF2 PRFs (SHA-1, SHA-256, SHA-384, SHA-512).
+pub fn Pbes2Params.derive_key_into(me: Pbes2Params, password: [u8], mut key_out: [u8]) fails { Error } {
+    let klen: u64 = me.cipher.key_len()
+    if key_out.len() < klen {
+        fail .BufferTooSmall
+    }
+    match me.kdf {
+        .Pbkdf2(kp) => {
+            if kp.key_length is .Some(kl) {
+                if kl.to_u64() != klen {
+                    fail .InvalidKeyLength
+                }
+            }
+            match kp.prf {
+                .HmacWithSha1 => {
+                    std.crypto.pbkdf2_hmac_sha1_into(password, kp.salt(), kp.iteration_count, mut key_out[0u64..klen]) catch {
+                        _err => fail .InvalidParameters
+                    }
+                }
+                .HmacWithSha256 => {
+                    std.crypto.pbkdf2_hmac_sha256_into(password, kp.salt(), kp.iteration_count, mut key_out[0u64..klen]) catch {
+                        _err => fail .InvalidParameters
+                    }
+                }
+                .HmacWithSha384 => {
+                    pbkdf2_hmac_sha384_into(password, kp.salt(), kp.iteration_count, mut key_out[0u64..klen])?
+                }
+                .HmacWithSha512 => {
+                    std.crypto.pbkdf2_hmac_sha512_into(password, kp.salt(), kp.iteration_count, mut key_out[0u64..klen]) catch {
+                        _err => fail .InvalidParameters
+                    }
+                }
+            }
+        }
+        .Scrypt(sp) => {
+            if sp.key_length is .Some(kl) {
+                if kl.to_u64() != klen {
+                    fail .InvalidKeyLength
+                }
+            }
+            let sc: std.crypto.ScryptParams = std.crypto.ScryptParams.new(sp.log_n, sp.r, sp.p) catch {
+                _err => fail .InvalidParameters
+            }
+            std.crypto.scrypt_into(password, sp.salt(), sc, mut key_out[0u64..klen]) catch {
+                _err => fail .InvalidParameters
+            }
+        }
+    }
+}
+
+/// Encrypts `plaintext_der` using PBES2 `params` and `password`, writing the full
+/// DER-encoded `EncryptedPrivateKeyInfo` directly into `out[0..]` with zero heap
+/// allocations (for PBKDF2), returning total DER bytes written.
+pub fn encrypt_private_key_der_with_params_into(
+    params: Pbes2Params,
+    password: [u8],
+    plaintext_der: [u8],
+    mut out: [u8],
+) -> u64 fails { Error } {
+    let key_buf: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key_buf)
+    let klen: u64 = params.cipher.key_len()
+    params.derive_key_into(password, mut key_buf[0u64..klen])?
+
+    let alg_len: u64 = params.encoded_alg_len()?
+    let ct_len: u64 = aes_cbc_padded_len(plaintext_der.len())
+    let ct_tlv_len: u64 = der_tlv_len(ct_len)?
+    let seq_body_len: u64 = alg_len + ct_tlv_len
+    let total_len: u64 = der_tlv_len(seq_body_len)?
+    if out.len() < total_len {
+        fail .BufferTooSmall
+    }
+
+    let p: u64 = write_der_header(mut out, 0u64, TAG_SEQUENCE, seq_body_len)?
+    p = params.encode_alg_at(mut out, p)?
+    p = write_der_header(mut out, p, TAG_OCTET_STRING, ct_len)?
+    let written_ct: u64 = aes_cbc_encrypt_into(
+        key_buf[0u64..klen],
+        params.cipher.iv(),
+        plaintext_der,
+        mut out[p..(p + ct_len)],
+    )?
+    p + written_ct
+}
+
+/// Encrypts `plaintext_der` using PBES2 `params` and `password`, returning a
+/// DER-encoded `EncryptedPrivateKeyInfo` inside a `SecretDocument`.
+pub fn encrypt_private_key_der_with_params(
+    params: Pbes2Params,
+    password: [u8],
+    plaintext_der: [u8],
+) -> SecretDocument fails { Error } {
+    let alg_len: u64 = params.encoded_alg_len()?
+    let ct_len: u64 = aes_cbc_padded_len(plaintext_der.len())
+    let total: u64 = der_tlv_len(alg_len + der_tlv_len(ct_len)?)?
+    let v: Vec<u8> = Vec.filled(total, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut v, 0u64, total)
+    let written: u64 = encrypt_private_key_der_with_params_into(params, password, plaintext_der, mut dst)?
+    v.truncate(written)
+    SecretDocument { der_bytes: v }
+}
+
+// ---------------------------------------------------------------------------
+// PKCS#8 `EncryptedPrivateKeyInfoRef` & `EncryptedPrivateKeyInfo`
+// ---------------------------------------------------------------------------
+
+/// Zero-copy PKCS#8 `EncryptedPrivateKeyInfo` (RFC 5208 §6):
+/// ```text
+/// EncryptedPrivateKeyInfo ::= SEQUENCE {
+///     encryptionAlgorithm  EncryptionAlgorithmIdentifier,
+///     encryptedData        OCTET STRING
+/// }
+/// ```
+@derive(Eq, Hash, Show)
+pub struct EncryptedPrivateKeyInfoRef {
+    /// Raw `EncryptionAlgorithmIdentifier` (`OID` + parameters).
+    pub encryption_algorithm: AlgorithmIdentifierRef
+    /// Decoded and validated PBES2 parameters (PBKDF2 / scrypt + AES-128/192/256-CBC).
+    pub pbes2: Pbes2Params
+    /// Span of the ciphertext bytes inside the `encryptedData` `OCTET STRING`.
+    pub encrypted_data: Span
+}
+
+/// Decodes a DER-encoded PKCS#8 `EncryptedPrivateKeyInfo` with zero heap allocations.
+pub fn parse_encrypted_private_key_info_ref(der: [u8]) -> EncryptedPrivateKeyInfoRef fails { Error } {
+    let (seq, next_outer): (DerTlv, u64) = decode_tlv_at(der, 0u64, der.len())?
+    if seq.tag_byte != TAG_SEQUENCE {
+        fail .InvalidTag
+    }
+    if next_outer != der.len() {
+        fail .TrailingData
+    }
+    let cur: u64 = seq.value.start
+    let end: u64 = seq.value.end
+    let (enc_alg, after_alg): (AlgorithmIdentifierRef, u64) = parse_algorithm_identifier_at(der, cur, end)?
+    let pbes2: Pbes2Params = parse_pbes2_from_algorithm(enc_alg, der)?
+    let (ct_tlv, after_ct): (DerTlv, u64) = decode_tlv_at(der, after_alg, end)?
+    if ct_tlv.tag_byte != TAG_OCTET_STRING {
+        fail .InvalidTag
+    }
+    if after_ct != end {
+        fail .TrailingData
+    }
+    EncryptedPrivateKeyInfoRef {
+        encryption_algorithm: enc_alg,
+        pbes2,
+        encrypted_data: ct_tlv.value,
+    }
+}
+
+@inline
+pub fn EncryptedPrivateKeyInfoRef.from_der(der: [u8]) -> EncryptedPrivateKeyInfoRef fails { Error } {
+    parse_encrypted_private_key_info_ref(der)?
+}
+
+@inline(always)
+pub fn EncryptedPrivateKeyInfoRef.encrypted_data_bytes(me: EncryptedPrivateKeyInfoRef, input: [u8]) -> [u8] {
+    me.encrypted_data.slice(input)
+}
+
+/// Exact canonical DER encoded length of this `EncryptedPrivateKeyInfoRef`.
+pub fn EncryptedPrivateKeyInfoRef.encoded_len(me: EncryptedPrivateKeyInfoRef) -> u64 fails { Error } {
+    let alg_len: u64 = me.pbes2.encoded_alg_len()?
+    let ct_tlv: u64 = der_tlv_len(me.encrypted_data.len())?
+    der_tlv_len(alg_len + ct_tlv)?
+}
+
+/// Re-encodes this `EncryptedPrivateKeyInfoRef` into `out[0..]` with zero heap allocations.
+pub fn EncryptedPrivateKeyInfoRef.encode_into(me: EncryptedPrivateKeyInfoRef, input: [u8], mut out: [u8]) -> u64 fails { Error } {
+    let alg_len: u64 = me.pbes2.encoded_alg_len()?
+    let ct_bytes: [u8] = me.encrypted_data.slice(input)
+    let ct_tlv: u64 = der_tlv_len(ct_bytes.len())?
+    let p: u64 = write_der_header(mut out, 0u64, TAG_SEQUENCE, alg_len + ct_tlv)?
+    p = me.pbes2.encode_alg_at(mut out, p)?
+    p = write_der_tlv(mut out, p, TAG_OCTET_STRING, ct_bytes)?
+    p
+}
+
+/// Decrypts this `EncryptedPrivateKeyInfoRef` using `password` directly into `out[0..]`
+/// with zero heap allocations (for PBKDF2), validating PKCS#7 padding in constant time
+/// and validating that the decrypted plaintext is a canonical DER `SEQUENCE`.
+/// Returns plaintext DER byte length.
+pub fn EncryptedPrivateKeyInfoRef.decrypt_into(
+    me: EncryptedPrivateKeyInfoRef,
+    input: [u8],
+    password: [u8],
+    mut out: [u8],
+) -> u64 fails { Error } {
+    let key_buf: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key_buf)
+    let klen: u64 = me.pbes2.cipher.key_len()
+    me.pbes2.derive_key_into(password, mut key_buf[0u64..klen])?
+
+    let ct: [u8] = me.encrypted_data.slice(input)
+    let pt_len: u64 = aes_cbc_decrypt_into(key_buf[0u64..klen], me.pbes2.cipher.iv(), ct, mut out)?
+    // Validate decrypted plaintext is a valid DER SEQUENCE (matches `pkcs8 0.11.0` `SecretDocument::try_from`)
+    validate_der_sequence(out[0u64..pt_len]) catch {
+        _err => {
+            std.mem.volatile_zero(mut out[0u64..pt_len])
+            fail .DecryptFailed
+        }
+    }
+    pt_len
+}
+
+/// Decrypts this `EncryptedPrivateKeyInfoRef` using `password`, returning a `SecretDocument`.
+pub fn EncryptedPrivateKeyInfoRef.decrypt(me: EncryptedPrivateKeyInfoRef, input: [u8], password: [u8]) -> SecretDocument fails { Error } {
+    let ct_len: u64 = me.encrypted_data.len()
+    if ct_len == 0u64 || (ct_len & 15u64) != 0u64 {
+        fail .DecryptFailed
+    }
+    let buf: Vec<u8> = Vec.filled(ct_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut buf, 0u64, ct_len)
+    let pt_len: u64 = me.decrypt_into(input, password, mut dst)?
+    buf.truncate(pt_len)
+    SecretDocument { der_bytes: buf }
+}
+
+pub fn EncryptedPrivateKeyInfoRef.to_der(me: EncryptedPrivateKeyInfoRef, input: [u8]) -> SecretDocument fails { Error } {
+    let total: u64 = me.encoded_len()?
+    let v: Vec<u8> = Vec.filled(total, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut v, 0u64, total)
+    let written: u64 = me.encode_into(input, mut dst)?
+    v.truncate(written)
+    SecretDocument { der_bytes: v }
+}
+
+pub fn EncryptedPrivateKeyInfoRef.to_pem(me: EncryptedPrivateKeyInfoRef, input: [u8], line_ending: LineEnding) -> str fails { Error } {
+    let doc: SecretDocument = me.to_der(input)?
+    defer doc.zeroize()
+    doc.to_pem(PEM_LABEL_ENCRYPTED_PRIVATE_KEY, line_ending)?
+}
+
+pub fn EncryptedPrivateKeyInfoRef.to_owned(me: EncryptedPrivateKeyInfoRef, input: [u8]) -> EncryptedPrivateKeyInfo {
+    EncryptedPrivateKeyInfo {
+        pbes2: me.pbes2.clone(),
+        encrypted_data: me.encrypted_data.to_vec(input),
+    }
+}
+
+/// Owned PKCS#8 `EncryptedPrivateKeyInfo`.
+@derive(Eq)
+pub struct EncryptedPrivateKeyInfo {
+    pub pbes2: Pbes2Params
+    pub encrypted_data: Vec<u8>
+}
+
+pub fn EncryptedPrivateKeyInfo.from_der(der: [u8]) -> EncryptedPrivateKeyInfo fails { Error } {
+    let r: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(der)?
+    r.to_owned(der)
+}
+
+/// Decodes a PEM-encoded `EncryptedPrivateKeyInfo` (`-----BEGIN ENCRYPTED PRIVATE KEY-----`).
+pub fn EncryptedPrivateKeyInfo.from_pem(pem: str) -> EncryptedPrivateKeyInfo fails { Error } {
+    let (label, der): (str, Vec<u8>) = decode_pem(pem)?
+    if label != PEM_LABEL_ENCRYPTED_PRIVATE_KEY {
+        fail .PemUnexpectedLabel
+    }
+    EncryptedPrivateKeyInfo.from_der(der.view_of())?
+}
+
+/// Encrypts `plaintext_der` using `params` and `password` into an owned `EncryptedPrivateKeyInfo`.
+pub fn EncryptedPrivateKeyInfo.encrypt_with_params(
+    params: Pbes2Params,
+    password: [u8],
+    plaintext_der: [u8],
+) -> EncryptedPrivateKeyInfo fails { Error } {
+    let key_buf: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key_buf)
+    let klen: u64 = params.cipher.key_len()
+    params.derive_key_into(password, mut key_buf[0u64..klen])?
+
+    let ct_len: u64 = aes_cbc_padded_len(plaintext_der.len())
+    let ct: Vec<u8> = Vec.filled(ct_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut ct, 0u64, ct_len)
+    let written: u64 = aes_cbc_encrypt_into(key_buf[0u64..klen], params.cipher.iv(), plaintext_der, mut dst)?
+    ct.truncate(written)
+    EncryptedPrivateKeyInfo { pbes2: params.clone(), encrypted_data: ct }
+}
+
+/// Decrypts this `EncryptedPrivateKeyInfo` using `password`, returning a `SecretDocument`.
+pub fn EncryptedPrivateKeyInfo.decrypt(me: EncryptedPrivateKeyInfo, password: [u8]) -> SecretDocument fails { Error } {
+    let key_buf: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut key_buf)
+    let klen: u64 = me.pbes2.cipher.key_len()
+    me.pbes2.derive_key_into(password, mut key_buf[0u64..klen])?
+
+    let ct: [u8] = me.encrypted_data.view_of()
+    let ct_len: u64 = ct.len()
+    if ct_len == 0u64 || (ct_len & 15u64) != 0u64 {
+        fail .DecryptFailed
+    }
+    let buf: Vec<u8> = Vec.filled(ct_len, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut buf, 0u64, ct_len)
+    let pt_len: u64 = aes_cbc_decrypt_into(key_buf[0u64..klen], me.pbes2.cipher.iv(), ct, mut dst)?
+    buf.truncate(pt_len)
+    SecretDocument.from_vec(move buf) catch {
+        _err => fail .DecryptFailed
+    }
+}
+
+pub fn EncryptedPrivateKeyInfo.encoded_len(me: EncryptedPrivateKeyInfo) -> u64 fails { Error } {
+    let alg_len: u64 = me.pbes2.encoded_alg_len()?
+    let ct_tlv: u64 = der_tlv_len(me.encrypted_data.len())?
+    der_tlv_len(alg_len + ct_tlv)?
+}
+
+pub fn EncryptedPrivateKeyInfo.encode_into(me: EncryptedPrivateKeyInfo, mut out: [u8]) -> u64 fails { Error } {
+    let alg_len: u64 = me.pbes2.encoded_alg_len()?
+    let ct: [u8] = me.encrypted_data.view_of()
+    let ct_tlv: u64 = der_tlv_len(ct.len())?
+    let p: u64 = write_der_header(mut out, 0u64, TAG_SEQUENCE, alg_len + ct_tlv)?
+    p = me.pbes2.encode_alg_at(mut out, p)?
+    p = write_der_tlv(mut out, p, TAG_OCTET_STRING, ct)?
+    p
+}
+
+pub fn EncryptedPrivateKeyInfo.to_der(me: EncryptedPrivateKeyInfo) -> SecretDocument fails { Error } {
+    let total: u64 = me.encoded_len()?
+    let v: Vec<u8> = Vec.filled(total, 0u8)
+    let dst: [u8] = Vec.slice_mut<u8>(mut v, 0u64, total)
+    let written: u64 = me.encode_into(mut dst)?
+    v.truncate(written)
+    SecretDocument { der_bytes: v }
+}
+
+pub fn EncryptedPrivateKeyInfo.to_pem(me: EncryptedPrivateKeyInfo, line_ending: LineEnding) -> str fails { Error } {
+    let doc: SecretDocument = me.to_der()?
+    defer doc.zeroize()
+    doc.to_pem(PEM_LABEL_ENCRYPTED_PRIVATE_KEY, line_ending)?
+}

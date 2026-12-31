@@ -1,0 +1,13 @@
+/// Pure Blood RFC 5958 PKCS#8 (`PrivateKeyInfo`, `EncryptedPrivateKeyInfo`,
+/// `OneAsymmetricKey` v2), RFC 5280 SPKI (`SubjectPublicKeyInfo`,
+/// `AlgorithmIdentifier`), RFC 7468 PEM, and RFC 8018 PKCS#5 PBES2
+/// (`PBKDF2-HMAC-SHA1/256/384/512`, `scrypt`, `AES-128/192/256-CBC`) library
+/// with full semantic parity against `pkcs8 0.11.0`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "pkcs8_spki"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

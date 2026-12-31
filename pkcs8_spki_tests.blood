@@ -1,0 +1,661 @@
+/// Comprehensive parity test suite porting all upstream `pkcs8 0.11.0` tests
+/// (RSA-2048, ECDSA P-256, Bign P-256, Ed25519 v1 & v2 `OneAsymmetricKey`,
+/// X25519, SPKI + RFC 7093 fingerprints + RFC 7469 pins, PBES2 PBKDF2-SHA1/256/384/512
+/// & scrypt + AES-128/192/256-CBC encrypt/decrypt, FIPS 197 AES vectors,
+/// `SecretDocument` volatile zeroization, and strict non-canonical DER / malformed PEM rejections).
+namespace pkcs8_spki
+
+// Independent SHA-256 fingerprints (RFC 7093 / spki 0.8) & SPKI pins (RFC 7469)
+priv const ED25519_PUB_FP: [u8; 32] = [
+    0xF3u8, 0x23u8, 0xDDu8, 0xBFu8, 0x09u8, 0x68u8, 0x4Au8, 0x32u8, 0x62u8, 0xFAu8, 0xC7u8, 0xD7u8, 0x9Eu8, 0xBEu8, 0xC9u8, 0x83u8,
+    0x9Fu8, 0x6Du8, 0x14u8, 0x24u8, 0x27u8, 0x09u8, 0xD9u8, 0x32u8, 0x8Du8, 0x5Du8, 0xF2u8, 0x33u8, 0x13u8, 0x7Bu8, 0xFBu8, 0x98u8,
+]
+priv const ED25519_PUB_PIN: [u8; 32] = [
+    0x55u8, 0xDDu8, 0x4Cu8, 0x74u8, 0xB0u8, 0xE4u8, 0x85u8, 0x34u8, 0xE2u8, 0xF4u8, 0xE1u8, 0x73u8, 0xCEu8, 0xCEu8, 0xB5u8, 0x0Du8,
+    0xF8u8, 0xF2u8, 0x7Au8, 0x7Au8, 0xC2u8, 0xAAu8, 0x89u8, 0x91u8, 0xCCu8, 0x7Au8, 0xE9u8, 0x14u8, 0xE0u8, 0x30u8, 0xBCu8, 0xEDu8,
+]
+priv const P256_PUB_FP: [u8; 32] = [
+    0xD9u8, 0x0Du8, 0xE4u8, 0x60u8, 0x69u8, 0xE0u8, 0x19u8, 0x5Du8, 0x7Fu8, 0xA0u8, 0x56u8, 0x65u8, 0x29u8, 0x25u8, 0x69u8, 0x1Bu8,
+    0x16u8, 0x1Au8, 0xDFu8, 0x02u8, 0x54u8, 0x42u8, 0x2Cu8, 0x13u8, 0x85u8, 0x99u8, 0x33u8, 0xD3u8, 0x73u8, 0xBFu8, 0xE0u8, 0xF8u8,
+]
+priv const P256_PUB_PIN: [u8; 32] = [
+    0xB9u8, 0x96u8, 0x8Du8, 0x56u8, 0xEDu8, 0x8Du8, 0x6Au8, 0xA3u8, 0xFBu8, 0x43u8, 0xB1u8, 0x5Fu8, 0xA0u8, 0x1Eu8, 0x35u8, 0x5Du8,
+    0x7Au8, 0x3Au8, 0x02u8, 0x03u8, 0xB1u8, 0x40u8, 0x8Bu8, 0x3Fu8, 0xD2u8, 0x73u8, 0x36u8, 0x37u8, 0xC4u8, 0xD1u8, 0x64u8, 0x2Cu8,
+]
+priv const RSA2048_PUB_FP: [u8; 32] = [
+    0x53u8, 0xADu8, 0x7Fu8, 0x46u8, 0x2Cu8, 0x03u8, 0x29u8, 0xC6u8, 0x39u8, 0xA9u8, 0xCDu8, 0x44u8, 0xE0u8, 0xF5u8, 0x7Fu8, 0x99u8,
+    0x71u8, 0x3Cu8, 0x92u8, 0xABu8, 0xE8u8, 0x4Du8, 0x39u8, 0xA7u8, 0x0Bu8, 0x2Cu8, 0xB6u8, 0xE0u8, 0xC4u8, 0x18u8, 0x6Au8, 0xABu8,
+]
+priv const RSA2048_PUB_PIN: [u8; 32] = [
+    0xEFu8, 0xEDu8, 0xA9u8, 0xBFu8, 0xEAu8, 0xD9u8, 0xFDu8, 0x05u8, 0x94u8, 0xF6u8, 0xA5u8, 0xCFu8, 0x6Fu8, 0xDFu8, 0x6Cu8, 0x16u8,
+    0x31u8, 0x16u8, 0xA3u8, 0xB1u8, 0xFAu8, 0xD6u8, 0xD7u8, 0x3Cu8, 0xEAu8, 0x05u8, 0x29u8, 0x5Bu8, 0x68u8, 0xFDu8, 0x17u8, 0x94u8,
+]
+
+priv fn expect_pki_err(der: [u8]) -> Error {
+    let got: Option<Error> = try {
+        let _ = parse_private_key_info_ref(der)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let .Some(err) = got else {
+        assert false
+        return .UnexpectedEof
+    }
+    err
+}
+
+priv fn expect_spki_err(der: [u8]) -> Error {
+    let got: Option<Error> = try {
+        let _ = parse_spki_ref(der)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let .Some(err) = got else {
+        assert false
+        return .UnexpectedEof
+    }
+    err
+}
+
+priv fn expect_pem_err(pem: [u8]) -> Error {
+    let out: [u8; 512] = [0u8; 512]
+    let got: Option<Error> = try {
+        let _ = decode_pem_into(pem, mut out)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    let .Some(err) = got else {
+        assert false
+        return .UnexpectedEof
+    }
+    err
+}
+
+// ---------------------------------------------------------------------------
+// 1. Upstream PKCS#8 `PrivateKeyInfo` DER & PEM Parity Tests
+// ---------------------------------------------------------------------------
+
+test "upstream_decode_and_encode_ec_p256_der_and_pem" {
+    let pk: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_P256_PRIV_DER)?
+    assert pk.version == .V1
+    assert pk.algorithm.oid == OID_EC_PUBLIC_KEY
+    assert pk.algorithm.oid == ObjectIdentifier.parse("1.2.840.10045.2.1")?
+    assert pk.algorithm.parameters_oid(VEC_P256_PRIV_DER)? == OID_SECP256R1
+    assert pk.algorithm.parameters_oid(VEC_P256_PRIV_DER)? == ObjectIdentifier.parse("1.2.840.10045.3.1.7")?
+    assert pk.private_key_bytes(VEC_P256_PRIV_DER).len() == 109u64
+    assert pk.private_key_bytes(VEC_P256_PRIV_DER)[0u64] == 0x30u8
+    assert pk.private_key_bytes(VEC_P256_PRIV_DER)[1u64] == 0x6Bu8
+    assert pk.attributes.is_none()
+    assert pk.public_key.is_none()
+
+    // Canonical DER re-encode matches verbatim upstream DER
+    let doc: SecretDocument = pk.to_der(VEC_P256_PRIV_DER)?
+    assert std.bytes.eq(doc.as_bytes(), VEC_P256_PRIV_DER)
+    doc.zeroize()
+
+    // PEM encode & decode roundtrip matches verbatim upstream PEM
+    let pem_out: str = pk.to_pem(VEC_P256_PRIV_DER, .LF)?
+    assert pem_out == VEC_P256_PRIV_PEM
+    let owned: PrivateKeyInfo = PrivateKeyInfo.from_pem(VEC_P256_PRIV_PEM)?
+    assert owned.version() == .V1
+    assert owned.algorithm.oid == OID_EC_PUBLIC_KEY
+    assert owned.algorithm.parameters_oid()? == OID_P256
+    assert owned.to_pem(.LF)? == VEC_P256_PRIV_PEM
+}
+
+test "upstream_decode_and_encode_ec_bign256_der_and_pem" {
+    let pk: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_BIGN256_PRIV_DER)?
+    assert pk.version == .V1
+    assert pk.algorithm.oid == ObjectIdentifier.parse("1.2.112.0.2.0.34.101.45.2.1")?
+    assert pk.algorithm.parameters_oid(VEC_BIGN256_PRIV_DER)? == ObjectIdentifier.parse("1.2.112.0.2.0.34.101.45.3.1")?
+    let expected_key: [u8; 32] = [
+        0x1Fu8, 0x66u8, 0xB5u8, 0xB8u8, 0x4Bu8, 0x73u8, 0x39u8, 0x67u8,
+        0x45u8, 0x33u8, 0xF0u8, 0x32u8, 0x9Cu8, 0x74u8, 0xF2u8, 0x18u8,
+        0x34u8, 0x28u8, 0x1Fu8, 0xEDu8, 0x07u8, 0x32u8, 0x42u8, 0x9Eu8,
+        0x0Cu8, 0x79u8, 0x23u8, 0x5Fu8, 0xC2u8, 0x73u8, 0xE2u8, 0x69u8,
+    ]
+    assert std.bytes.eq(pk.private_key_bytes(VEC_BIGN256_PRIV_DER), expected_key)
+
+    let doc: SecretDocument = pk.to_der(VEC_BIGN256_PRIV_DER)?
+    assert std.bytes.eq(doc.as_bytes(), VEC_BIGN256_PRIV_DER)
+    assert pk.to_pem(VEC_BIGN256_PRIV_DER, .LF)? == VEC_BIGN256_PRIV_PEM
+}
+
+test "upstream_decode_and_encode_ed25519_v1_and_v2_one_asymmetric_key" {
+    // RFC 8410 §10.3 Ed25519 PKCS#8 v1
+    let v1: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_ED25519_PRIV_V1_DER)?
+    assert v1.version == .V1
+    assert !v1.version.has_public_key()
+    assert v1.algorithm.oid == OID_ED25519
+    assert v1.algorithm.parameters.is_none()
+    let expected_v1_key: [u8; 34] = [
+        0x04u8, 0x20u8, 0x17u8, 0xEDu8, 0x9Cu8, 0x73u8, 0xE9u8, 0xDBu8,
+        0x64u8, 0x9Eu8, 0xC1u8, 0x89u8, 0xA6u8, 0x12u8, 0x83u8, 0x1Cu8,
+        0x5Fu8, 0xC5u8, 0x70u8, 0x23u8, 0x82u8, 0x07u8, 0xC1u8, 0xAAu8,
+        0x9Du8, 0xFBu8, 0xD2u8, 0xC5u8, 0x3Eu8, 0x3Fu8, 0xF5u8, 0xE5u8,
+        0xEAu8, 0x85u8,
+    ]
+    assert std.bytes.eq(v1.private_key_bytes(VEC_ED25519_PRIV_V1_DER), expected_v1_key)
+    assert std.bytes.eq(v1.to_der(VEC_ED25519_PRIV_V1_DER)?.as_bytes(), VEC_ED25519_PRIV_V1_DER)
+    assert v1.to_pem(VEC_ED25519_PRIV_V1_DER, .LF)? == VEC_ED25519_PRIV_V1_PEM
+
+    // RFC 8410 §10.3 Ed25519 PKCS#8 v2 (`OneAsymmetricKey` with [0] attributes + [1] publicKey)
+    let v2: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_ED25519_PRIV_V2_DER)?
+    assert v2.version == .V2
+    assert v2.version.has_public_key()
+    assert v2.algorithm.oid == OID_ED25519
+    assert v2.algorithm.parameters.is_none()
+    let expected_v2_priv: [u8; 34] = [
+        0x04u8, 0x20u8, 0xD4u8, 0xEEu8, 0x72u8, 0xDBu8, 0xF9u8, 0x13u8,
+        0x58u8, 0x4Au8, 0xD5u8, 0xB6u8, 0xD8u8, 0xF1u8, 0xF7u8, 0x69u8,
+        0xF8u8, 0xADu8, 0x3Au8, 0xFEu8, 0x7Cu8, 0x28u8, 0xCBu8, 0xF1u8,
+        0xD4u8, 0xFBu8, 0xE0u8, 0x97u8, 0xA8u8, 0x8Fu8, 0x44u8, 0x75u8,
+        0x58u8, 0x42u8,
+    ]
+    let expected_v2_pub: [u8; 32] = [
+        0x19u8, 0xBFu8, 0x44u8, 0x09u8, 0x69u8, 0x84u8, 0xCDu8, 0xFEu8,
+        0x85u8, 0x41u8, 0xBAu8, 0xC1u8, 0x67u8, 0xDCu8, 0x3Bu8, 0x96u8,
+        0xC8u8, 0x50u8, 0x86u8, 0xAAu8, 0x30u8, 0xB6u8, 0xB6u8, 0xCBu8,
+        0x0Cu8, 0x5Cu8, 0x38u8, 0xADu8, 0x70u8, 0x31u8, 0x66u8, 0xE1u8,
+    ]
+    assert std.bytes.eq(v2.private_key_bytes(VEC_ED25519_PRIV_V2_DER), expected_v2_priv)
+    assert v2.attributes.is_some()
+    let .Some(pub_bs) = v2.public_key else { assert false; return }
+    assert pub_bs.unused_bits == 0u8
+    let .Some(pub_bytes) = pub_bs.as_bytes(VEC_ED25519_PRIV_V2_DER) else { assert false; return }
+    assert std.bytes.eq(pub_bytes, expected_v2_pub)
+
+    // Full roundtrip preserves [0] attributes byte-for-byte
+    assert std.bytes.eq(v2.to_der(VEC_ED25519_PRIV_V2_DER)?.as_bytes(), VEC_ED25519_PRIV_V2_DER)
+    assert v2.to_pem(VEC_ED25519_PRIV_V2_DER, .LF)? == VEC_ED25519_PRIV_V2_PEM
+
+    // Minimal roundtrip (`pkcs8 0.11.0` Encode parity: omits [0] attributes)
+    let min_buf: [u8; 128] = [0u8; 128]
+    let min_len: u64 = v2.encode_minimal_into(VEC_ED25519_PRIV_V2_DER, mut min_buf)?
+    let v2_min: PrivateKeyInfoRef = parse_private_key_info_ref(min_buf[0u64..min_len])?
+    assert v2_min.version == .V2
+    assert v2_min.attributes.is_none()
+    assert std.bytes.eq(v2_min.private_key_bytes(min_buf[0u64..min_len]), expected_v2_priv)
+    let .Some(min_pub) = v2_min.public_key else { assert false; return }
+    assert std.bytes.eq(min_pub.raw_bytes(min_buf[0u64..min_len]), expected_v2_pub)
+}
+
+test "upstream_decode_and_encode_rsa2048_and_x25519" {
+    // RSA-2048 (1217B DER / 1704B PEM with NULL parameters)
+    let rsa: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_RSA2048_PRIV_DER)?
+    assert rsa.version == .V1
+    assert rsa.algorithm.oid == OID_RSA_ENCRYPTION
+    assert rsa.algorithm.parameters_is_null()
+    assert rsa.private_key_bytes(VEC_RSA2048_PRIV_DER).len() == 1191u64
+    assert std.bytes.eq(rsa.to_der(VEC_RSA2048_PRIV_DER)?.as_bytes(), VEC_RSA2048_PRIV_DER)
+    assert rsa.to_pem(VEC_RSA2048_PRIV_DER, .LF)? == VEC_RSA2048_PRIV_PEM
+    let rsa_owned: PrivateKeyInfo = PrivateKeyInfo.from_pem(VEC_RSA2048_PRIV_PEM)?
+    assert rsa_owned.algorithm.parameters_is_null()
+    assert rsa_owned.to_pem(.LF)? == VEC_RSA2048_PRIV_PEM
+
+    // X25519
+    let x25519: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_X25519_PRIV_DER)?
+    assert x25519.version == .V1
+    assert x25519.algorithm.oid == OID_X25519
+    assert x25519.algorithm.parameters.is_none()
+    assert x25519.private_key_bytes(VEC_X25519_PRIV_DER).len() == 34u64
+    assert std.bytes.eq(x25519.to_der(VEC_X25519_PRIV_DER)?.as_bytes(), VEC_X25519_PRIV_DER)
+    assert x25519.to_pem(VEC_X25519_PRIV_DER, .LF)? == VEC_X25519_PRIV_PEM
+}
+
+// ---------------------------------------------------------------------------
+// 2. SPKI (`SubjectPublicKeyInfo`) DER/PEM + RFC 7093 Fingerprints & RFC 7469 Pins
+// ---------------------------------------------------------------------------
+
+test "upstream_spki_ed25519_p256_rsa2048_and_fingerprints" {
+    // Ed25519 SPKI
+    let ed: SubjectPublicKeyInfoRef = parse_spki_ref(VEC_ED25519_PUB_DER)?
+    assert ed.algorithm.oid == OID_ED25519
+    assert ed.algorithm.parameters.is_none()
+    assert ed.subject_public_key.unused_bits == 0u8
+    assert ed.subject_public_key.bit_len() == 256u64
+    assert std.bytes.eq(ed.fingerprint_bytes(VEC_ED25519_PUB_DER), ED25519_PUB_FP)
+    assert std.bytes.eq(ed.spki_pin_sha256(VEC_ED25519_PUB_DER), ED25519_PUB_PIN)
+    assert std.bytes.eq(ed.to_der(VEC_ED25519_PUB_DER)?.as_bytes(), VEC_ED25519_PUB_DER)
+    assert ed.to_pem(VEC_ED25519_PUB_DER, .LF)? == VEC_ED25519_PUB_PEM
+    let ed_owned: SubjectPublicKeyInfo = SubjectPublicKeyInfo.from_pem(VEC_ED25519_PUB_PEM)?
+    assert std.bytes.eq(ed_owned.fingerprint_bytes(), ED25519_PUB_FP)
+    assert std.bytes.eq(ed_owned.spki_pin_sha256()?, ED25519_PUB_PIN)
+
+    // P-256 SPKI
+    let p256: SubjectPublicKeyInfoRef = parse_spki_ref(VEC_P256_PUB_DER)?
+    assert p256.algorithm.oid == OID_EC_PUBLIC_KEY
+    assert p256.algorithm.parameters_oid(VEC_P256_PUB_DER)? == OID_P256
+    assert p256.subject_public_key.raw_bytes(VEC_P256_PUB_DER).len() == 65u64
+    assert std.bytes.eq(p256.fingerprint_bytes(VEC_P256_PUB_DER), P256_PUB_FP)
+    assert std.bytes.eq(p256.spki_pin_sha256(VEC_P256_PUB_DER), P256_PUB_PIN)
+    assert p256.to_pem(VEC_P256_PUB_DER, .LF)? == VEC_P256_PUB_PEM
+
+    // RSA-2048 SPKI
+    let rsa: SubjectPublicKeyInfoRef = parse_spki_ref(VEC_RSA2048_PUB_DER)?
+    assert rsa.algorithm.oid == OID_RSA_ENCRYPTION
+    assert rsa.algorithm.parameters_is_null()
+    assert rsa.subject_public_key.raw_bytes(VEC_RSA2048_PUB_DER).len() == 270u64
+    assert std.bytes.eq(rsa.fingerprint_bytes(VEC_RSA2048_PUB_DER), RSA2048_PUB_FP)
+    assert std.bytes.eq(rsa.spki_pin_sha256(VEC_RSA2048_PUB_DER), RSA2048_PUB_PIN)
+    assert rsa.to_pem(VEC_RSA2048_PUB_DER, .LF)? == VEC_RSA2048_PUB_PEM
+}
+
+// ---------------------------------------------------------------------------
+// 3. FIPS 197 Official AES-128 / AES-192 / AES-256 Test Vectors
+// ---------------------------------------------------------------------------
+
+test "fips197_aes128_aes192_aes256_vectors" {
+    let pt: [u8; 16] = [
+        0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8,
+    ]
+    // FIPS 197 Appendix C.1 (AES-128)
+    let k128: [u8; 16] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+    ]
+    let ct128_exp: [u8; 16] = [
+        0x69u8, 0xC4u8, 0xE0u8, 0xD8u8, 0x6Au8, 0x7Bu8, 0x04u8, 0x30u8,
+        0xD8u8, 0xCDu8, 0xB7u8, 0x80u8, 0x70u8, 0xB4u8, 0xC5u8, 0x5Au8,
+    ]
+    let ct128: [u8; 16] = aes_encrypt_block_oneshot(k128, pt)?
+    assert std.bytes.eq(ct128, ct128_exp)
+    assert std.bytes.eq(aes_decrypt_block_oneshot(k128, ct128)?, pt)
+
+    // FIPS 197 Appendix C.2 (AES-192)
+    let k192: [u8; 24] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+    ]
+    let ct192_exp: [u8; 16] = [
+        0xDDu8, 0xA9u8, 0x7Cu8, 0xA4u8, 0x86u8, 0x4Cu8, 0xDFu8, 0xE0u8,
+        0x6Eu8, 0xAFu8, 0x70u8, 0xA0u8, 0xECu8, 0x0Du8, 0x71u8, 0x91u8,
+    ]
+    let ct192: [u8; 16] = aes_encrypt_block_oneshot(k192, pt)?
+    assert std.bytes.eq(ct192, ct192_exp)
+    assert std.bytes.eq(aes_decrypt_block_oneshot(k192, ct192)?, pt)
+
+    // FIPS 197 Appendix C.3 (AES-256)
+    let k256: [u8; 32] = [
+        0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8,
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    let ct256_exp: [u8; 16] = [
+        0x8Eu8, 0xA2u8, 0xB7u8, 0xCAu8, 0x51u8, 0x67u8, 0x45u8, 0xBFu8,
+        0xEAu8, 0xFCu8, 0x49u8, 0x90u8, 0x4Bu8, 0x49u8, 0x60u8, 0x89u8,
+    ]
+    let ct256: [u8; 16] = aes_encrypt_block_oneshot(k256, pt)?
+    assert std.bytes.eq(ct256, ct256_exp)
+    assert std.bytes.eq(aes_decrypt_block_oneshot(k256, ct256)?, pt)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Upstream `EncryptedPrivateKeyInfo` PBES2 Decode, Decrypt, Encrypt & Wrong Password
+// ---------------------------------------------------------------------------
+
+test "upstream_encpriv_aes256_pbkdf2_sha256_decrypt_and_encrypt_exact" {
+    let enc: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(VEC_ENC_AES256_PBKDF2_SHA256_DER)?
+    assert enc.encryption_algorithm.oid == OID_PBES2
+    let .Pbkdf2(kp) = enc.pbes2.kdf else { assert false; return }
+    let exp_salt: [u8; 8] = [0x79u8, 0xD9u8, 0x82u8, 0xE7u8, 0x0Du8, 0xF9u8, 0x1Au8, 0x88u8]
+    assert std.bytes.eq(kp.salt(), exp_salt)
+    assert kp.iteration_count == 2048u32
+    assert kp.key_length.is_none()
+    assert kp.prf == .HmacWithSha256
+    let .Aes256Cbc(iv) = enc.pbes2.cipher else { assert false; return }
+    let exp_iv: [u8; 16] = [
+        0xB2u8, 0xD0u8, 0x2Du8, 0x78u8, 0xB2u8, 0xEFu8, 0xD9u8, 0xDFu8,
+        0xF6u8, 0x94u8, 0xCFu8, 0x8Eu8, 0x0Au8, 0xF4u8, 0x09u8, 0x25u8,
+    ]
+    assert std.bytes.eq(iv, exp_iv)
+    assert enc.encrypted_data_bytes(VEC_ENC_AES256_PBKDF2_SHA256_DER).len() == 64u64
+
+    // Re-encode DER & PEM byte-for-byte identical to OpenSSL / pkcs8 0.11.0
+    assert std.bytes.eq(enc.to_der(VEC_ENC_AES256_PBKDF2_SHA256_DER)?.as_bytes(), VEC_ENC_AES256_PBKDF2_SHA256_DER)
+    assert enc.to_pem(VEC_ENC_AES256_PBKDF2_SHA256_DER, .LF)? == VEC_ENC_AES256_PBKDF2_SHA256_PEM
+
+    // Decrypt with real password `"hunter42"` -> exact `VEC_ED25519_PRIV_V1_DER`
+    let dec: SecretDocument = enc.decrypt(VEC_ENC_AES256_PBKDF2_SHA256_DER, b"hunter42")?
+    assert std.bytes.eq(dec.as_bytes(), VEC_ED25519_PRIV_V1_DER)
+    dec.zeroize()
+
+    // Encrypt `VEC_ED25519_PRIV_V1_DER` with exact params -> byte-for-byte `VEC_ENC_AES256_PBKDF2_SHA256_DER`
+    let params: Pbes2Params = Pbes2Params.pbkdf2_sha256_aes256_cbc(2048u32, exp_salt, exp_iv)?
+    let plain_pk: PrivateKeyInfoRef = parse_private_key_info_ref(VEC_ED25519_PRIV_V1_DER)?
+    let re_enc: SecretDocument = plain_pk.encrypt_with_params(VEC_ED25519_PRIV_V1_DER, params, b"hunter42")?
+    assert std.bytes.eq(re_enc.as_bytes(), VEC_ENC_AES256_PBKDF2_SHA256_DER)
+    re_enc.zeroize()
+
+    // High-level PEM encrypted decrypt
+    let owned_pk: PrivateKeyInfo = PrivateKeyInfo.from_encrypted_pem(VEC_ENC_AES256_PBKDF2_SHA256_PEM, b"hunter42")?
+    assert owned_pk.algorithm.oid == OID_ED25519
+    assert std.bytes.eq(owned_pk.to_der()?.as_bytes(), VEC_ED25519_PRIV_V1_DER)
+
+    // Wrong password & tampered ciphertext fail with `.DecryptFailed`
+    let bad_pw: Option<Error> = try {
+        let _ = enc.decrypt(VEC_ENC_AES256_PBKDF2_SHA256_DER, b"hunter43")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_pw == .Some(.DecryptFailed)
+
+    let bad_empty: Option<Error> = try {
+        let _ = enc.decrypt(VEC_ENC_AES256_PBKDF2_SHA256_DER, b"")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_empty == .Some(.DecryptFailed)
+
+    let tampered: [u8; 158] = VEC_ENC_AES256_PBKDF2_SHA256_DER
+    tampered[157u64] = tampered[157u64] ^ 0x01u8
+    let t_enc: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(tampered)?
+    let bad_ct: Option<Error> = try {
+        let _ = t_enc.decrypt(tampered, b"hunter42")?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert bad_ct == .Some(.DecryptFailed)
+}
+
+test "upstream_encpriv_aes128_pbkdf2_sha1_decrypt_and_encrypt_exact" {
+    let enc: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(VEC_ENC_AES128_PBKDF2_SHA1_DER)?
+    assert enc.encryption_algorithm.oid == OID_PBES2
+    let .Pbkdf2(kp) = enc.pbes2.kdf else { assert false; return }
+    let exp_salt: [u8; 8] = [0xE8u8, 0x76u8, 0x5Eu8, 0x01u8, 0xE4u8, 0x3Bu8, 0x6Bu8, 0xADu8]
+    assert std.bytes.eq(kp.salt(), exp_salt)
+    assert kp.iteration_count == 2048u32
+    assert kp.prf == .HmacWithSha1
+    let .Aes128Cbc(iv) = enc.pbes2.cipher else { assert false; return }
+    let exp_iv: [u8; 16] = [
+        0x22u8, 0x30u8, 0x80u8, 0xA7u8, 0x1Bu8, 0xCDu8, 0x2Bu8, 0x9Au8,
+        0x25u8, 0x6Du8, 0x87u8, 0x6Cu8, 0x92u8, 0x49u8, 0x79u8, 0xD2u8,
+    ]
+    assert std.bytes.eq(iv, exp_iv)
+
+    // Canonical DER re-encode omits default HMAC-SHA1 PRF and matches upstream verbatim
+    assert std.bytes.eq(enc.to_der(VEC_ENC_AES128_PBKDF2_SHA1_DER)?.as_bytes(), VEC_ENC_AES128_PBKDF2_SHA1_DER)
+
+    // Real decrypt & re-encrypt byte-for-byte parity
+    let dec: SecretDocument = enc.decrypt(VEC_ENC_AES128_PBKDF2_SHA1_DER, b"hunter42")?
+    assert std.bytes.eq(dec.as_bytes(), VEC_ED25519_PRIV_V1_DER)
+
+    let params: Pbes2Params = Pbes2Params.pbkdf2_sha1_aes128_cbc(2048u32, exp_salt, exp_iv)?
+    let re_enc: SecretDocument = encrypt_private_key_der_with_params(params, b"hunter42", VEC_ED25519_PRIV_V1_DER)?
+    assert std.bytes.eq(re_enc.as_bytes(), VEC_ENC_AES128_PBKDF2_SHA1_DER)
+}
+
+test "pbes2_pbkdf2_sha512_sha384_and_scrypt_roundtrips" {
+    // Upstream scrypt DER (`log_n = 15`) & PEM (`log_n = 14`) exact structural parse & canonical re-encode
+    let sc_enc: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(VEC_ENC_AES256_SCRYPT_DER)?
+    let .Scrypt(sp) = sc_enc.pbes2.kdf else { assert false; return }
+    assert sp.log_n == 15u8
+    assert sp.r == 8u32
+    assert sp.p == 1u32
+    assert std.bytes.eq(sc_enc.to_der(VEC_ENC_AES256_SCRYPT_DER)?.as_bytes(), VEC_ENC_AES256_SCRYPT_DER)
+
+    let sc_pem_owned: EncryptedPrivateKeyInfo = EncryptedPrivateKeyInfo.from_pem(VEC_ENC_AES256_SCRYPT_PEM)?
+    let .Scrypt(sp_pem) = sc_pem_owned.pbes2.kdf else { assert false; return }
+    assert sp_pem.log_n == 14u8
+    assert sp_pem.r == 8u32
+    assert sp_pem.p == 1u32
+    assert sc_pem_owned.to_pem(.LF)? == VEC_ENC_AES256_SCRYPT_PEM
+
+    let salt: [u8; 16] = [
+        0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8,
+        0x90u8, 0xA0u8, 0xB0u8, 0xC0u8, 0xD0u8, 0xE0u8, 0xF0u8, 0x01u8,
+    ]
+    let iv: [u8; 16] = [
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x11u8, 0x22u8,
+        0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0x00u8,
+    ]
+
+    // PBKDF2-HMAC-SHA512 + AES-256-CBC on P-256 private key
+    let p512: Pbes2Params = Pbes2Params.pbkdf2_sha512_aes256_cbc(64u32, salt, iv)?
+    let enc512: SecretDocument = encrypt_private_key_der_with_params(p512, b"s3cr3t-sha512", VEC_P256_PRIV_DER)?
+    let dec512: PrivateKeyInfo = PrivateKeyInfo.from_encrypted_der(enc512.as_bytes(), b"s3cr3t-sha512")?
+    assert std.bytes.eq(dec512.to_der()?.as_bytes(), VEC_P256_PRIV_DER)
+
+    // PBKDF2-HMAC-SHA512 + AES-128-CBC on X25519 private key
+    let p512_128: Pbes2Params = Pbes2Params.pbkdf2_sha512_aes128_cbc(32u32, salt, iv)?
+    let enc512_128: EncryptedPrivateKeyInfo = EncryptedPrivateKeyInfo.encrypt_with_params(p512_128, b"pw128", VEC_X25519_PRIV_DER)?
+    let pem512_128: str = enc512_128.to_pem(.CRLF)?
+    let parsed_epki: EncryptedPrivateKeyInfo = EncryptedPrivateKeyInfo.from_pem(pem512_128)?
+    assert std.bytes.eq(parsed_epki.decrypt(b"pw128")?.as_bytes(), VEC_X25519_PRIV_DER)
+
+    // PBKDF2-HMAC-SHA384 + AES-256-CBC
+    let p384: Pbes2Params = Pbes2Params.pbkdf2_sha384_aes256_cbc(16u32, salt, iv)?
+    let enc384: SecretDocument = encrypt_private_key_der_with_params(p384, b"pw384", VEC_ED25519_PRIV_V1_DER)?
+    let dec384: PrivateKeyInfo = PrivateKeyInfo.from_encrypted_der(enc384.as_bytes(), b"pw384")?
+    assert std.bytes.eq(dec384.to_der()?.as_bytes(), VEC_ED25519_PRIV_V1_DER)
+
+    // Fast scrypt (log_n = 4, r = 1, p = 1) + AES-256-CBC encrypt & decrypt
+    let psc: Pbes2Params = Pbes2Params.scrypt_aes256_cbc(4u8, 1u32, 1u32, salt, iv)?
+    let enc_sc: SecretDocument = encrypt_private_key_der_with_params(psc, b"scrypt-pw", VEC_ED25519_PRIV_V1_DER)?
+    let dec_sc: PrivateKeyInfo = PrivateKeyInfo.from_encrypted_der(enc_sc.as_bytes(), b"scrypt-pw")?
+    assert std.bytes.eq(dec_sc.to_der()?.as_bytes(), VEC_ED25519_PRIV_V1_DER)
+}
+
+// ---------------------------------------------------------------------------
+// 5. `SecretDocument` Volatile Zeroization, Redaction, Constant-Time Eq & OID Table
+// ---------------------------------------------------------------------------
+
+test "secret_document_volatile_zeroize_and_redaction" {
+    let doc: SecretDocument = SecretDocument.from_der(VEC_ED25519_PRIV_V1_DER)?
+    assert doc.len() == 48u64
+    assert std.text.show(doc) == "<REDACTED>"
+
+    let doc2: SecretDocument = SecretDocument.from_der(VEC_ED25519_PRIV_V1_DER)?
+    assert SecretDocument.ct_eq(doc, doc2)
+
+    doc.zeroize()
+    assert doc.len() == 0u64
+    assert !SecretDocument.ct_eq(doc, doc2)
+    doc2.wipe_and_drop()
+
+    let pk1: PrivateKeyInfo = PrivateKeyInfo.from_der(VEC_ED25519_PRIV_V1_DER)?
+    let pk2: PrivateKeyInfo = PrivateKeyInfo.from_der(VEC_ED25519_PRIV_V1_DER)?
+    assert PrivateKeyInfo.ct_eq(pk1, pk2)
+    assert std.text.show(pk1) == "PrivateKeyInfo(<REDACTED>)"
+    pk1.zeroize()
+    assert pk1.private_key.is_empty()
+    assert !PrivateKeyInfo.ct_eq(pk1, pk2)
+
+    // Verify all well-known OID constants roundtrip through dotted-decimal parse/format
+    assert OID_RSA_ENCRYPTION.to_str()? == "1.2.840.113549.1.1.1"
+    assert OID_EC_PUBLIC_KEY.to_str()? == "1.2.840.10045.2.1"
+    assert OID_ED25519.to_str()? == "1.3.101.112"
+    assert OID_ED448.to_str()? == "1.3.101.113"
+    assert OID_X25519.to_str()? == "1.3.101.110"
+    assert OID_X448.to_str()? == "1.3.101.111"
+    assert OID_P256.to_str()? == "1.2.840.10045.3.1.7"
+    assert OID_P384.to_str()? == "1.3.132.0.34"
+    assert OID_P521.to_str()? == "1.3.132.0.35"
+    assert OID_SECP256K1.to_str()? == "1.3.132.0.10"
+    assert OID_PBES2.to_str()? == "1.2.840.113549.1.5.13"
+    assert OID_PBKDF2.to_str()? == "1.2.840.113549.1.5.12"
+    assert OID_HMAC_WITH_SHA256.to_str()? == "1.2.840.113549.2.9"
+    assert OID_HMAC_WITH_SHA512.to_str()? == "1.2.840.113549.2.11"
+    assert OID_AES128_CBC.to_str()? == "2.16.840.1.101.3.4.1.2"
+    assert OID_AES256_CBC.to_str()? == "2.16.840.1.101.3.4.1.42"
+    assert oid_name(OID_ED25519) == .Some("id-Ed25519")
+    assert oid_name(OID_PBES2) == .Some("id-PBES2")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Strict Non-Canonical DER, PKCS#8 Version Mismatch & Malformed PEM Rejections
+// ---------------------------------------------------------------------------
+
+test "reject_noncanonical_der_and_version_mismatches" {
+    // 1. Indefinite length (0x80) rejected
+    assert expect_pki_err([0x30u8, 0x80u8, 0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]) == .IndefiniteLength
+
+    // 2. Non-minimal long-form length (0x81 0x05 instead of 0x05)
+    assert expect_pki_err([0x30u8, 0x81u8, 0x05u8, 0x02u8, 0x01u8, 0x00u8, 0x05u8, 0x00u8]) == .Noncanonical
+
+    // 3. Leading zero in long-form length (0x82 0x00 0x80)
+    assert expect_pki_err([0x30u8, 0x82u8, 0x00u8, 0x80u8]) == .Noncanonical
+
+    // 4. Non-minimal INTEGER for version (0x02 0x02 0x00 0x00)
+    assert expect_pki_err([0x30u8, 0x0Du8, 0x02u8, 0x02u8, 0x00u8, 0x00u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Bu8, 0x65u8, 0x70u8, 0x04u8, 0x00u8]) == .Noncanonical
+
+    // 5. Invalid PKCS#8 version (2)
+    assert expect_pki_err([0x30u8, 0x0Cu8, 0x02u8, 0x01u8, 0x02u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Bu8, 0x65u8, 0x70u8, 0x04u8, 0x00u8]) == .InvalidVersion
+
+    // 6. V2 missing [1] publicKey -> MissingPublicKey
+    assert expect_pki_err([0x30u8, 0x0Cu8, 0x02u8, 0x01u8, 0x01u8, 0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Bu8, 0x65u8, 0x70u8, 0x04u8, 0x00u8]) == .MissingPublicKey
+
+    // 7. V1 with unexpected [1] publicKey -> UnexpectedPublicKey
+    assert expect_pki_err([
+        0x30u8, 0x10u8, 0x02u8, 0x01u8, 0x00u8,
+        0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Bu8, 0x65u8, 0x70u8,
+        0x04u8, 0x00u8,
+        0x81u8, 0x02u8, 0x00u8, 0xAAu8,
+    ]) == .UnexpectedPublicKey
+
+    // 8. Trailing byte after valid DER
+    let with_tail: [u8; 49] = [0u8; 49]
+    let _ = std.slice.copy_bytes(mut with_tail[0u64..48u64], VEC_ED25519_PRIV_V1_DER)
+    with_tail[48u64] = 0x00u8
+    assert expect_pki_err(with_tail) == .TrailingData
+
+    // 9. SPKI BIT STRING with non-zero trailing pad bits (unused_bits = 3, last byte = 0x01)
+    assert expect_spki_err([
+        0x30u8, 0x0Bu8,
+        0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Bu8, 0x65u8, 0x70u8,
+        0x03u8, 0x02u8, 0x03u8, 0x01u8,
+    ]) == .Noncanonical
+
+    // 10. SPKI BIT STRING with unused_bits = 8
+    assert expect_spki_err([
+        0x30u8, 0x0Bu8,
+        0x30u8, 0x05u8, 0x06u8, 0x03u8, 0x2Bu8, 0x65u8, 0x70u8,
+        0x03u8, 0x02u8, 0x08u8, 0x00u8,
+    ]) == .InvalidBitString
+
+    // 11. Non-minimal OID (leading 0x80 continuation byte)
+    assert expect_spki_err([
+        0x30u8, 0x0Cu8,
+        0x30u8, 0x06u8, 0x06u8, 0x04u8, 0x2Bu8, 0x80u8, 0x65u8, 0x70u8,
+        0x03u8, 0x02u8, 0x00u8, 0xFFu8,
+    ]) == .OidMalformed
+}
+
+test "reject_malformed_pem_and_wrong_labels" {
+    // Missing boundary
+    assert expect_pem_err(b"not a pem document at all") == .PemMissingBoundary
+    // Missing END boundary
+    assert expect_pem_err(b"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n") == .PemMissingBoundary
+    // Mismatched BEGIN/END labels
+    assert expect_pem_err(b"-----BEGIN PUBLIC KEY-----\nMCow\n-----END PRIVATE KEY-----\n") == .PemMismatchedLabel
+    // Invalid Base64 character
+    assert expect_pem_err(b"-----BEGIN PUBLIC KEY-----\nMC*w\n-----END PUBLIC KEY-----\n") == .PemInvalidBase64
+    // Non-zero trailing Base64 bits (strict RFC 4648)
+    assert expect_pem_err(b"-----BEGIN PUBLIC KEY-----\nAB==\n-----END PUBLIC KEY-----\n") == .PemInvalidBase64
+    // Trailing non-whitespace garbage after END
+    assert expect_pem_err(b"-----BEGIN PUBLIC KEY-----\nMCow\n-----END PUBLIC KEY-----\nEXTRA") == .PemTrailingData
+
+    // Wrong label rejected by typed decoders
+    let wrong_priv: Option<Error> = try {
+        let _ = PrivateKeyInfo.from_pem(VEC_ED25519_PUB_PEM)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert wrong_priv == .Some(.PemUnexpectedLabel)
+
+    let wrong_pub: Option<Error> = try {
+        let _ = SubjectPublicKeyInfo.from_pem(VEC_ED25519_PRIV_V1_PEM)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert wrong_pub == .Some(.PemUnexpectedLabel)
+
+    let wrong_enc: Option<Error> = try {
+        let _ = EncryptedPrivateKeyInfo.from_pem(VEC_ED25519_PRIV_V1_PEM)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert wrong_enc == .Some(.PemUnexpectedLabel)
+}
+
+test "pbes2_explicit_key_length_and_aes192_cbc_roundtrip" {
+    let salt: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let iv: [u8; 16] = [0x42u8; 16]
+    // AES-192-CBC with explicit keyLength = 24
+    let kp: Pbkdf2Params = Pbkdf2Params.new(salt, 12u32, .Some(24u32), .HmacWithSha256)?
+    let params: Pbes2Params = Pbes2Params { kdf: .Pbkdf2(kp), cipher: .Aes192Cbc(iv) }
+    let enc_doc: SecretDocument = encrypt_private_key_der_with_params(params, b"aes192-pw", VEC_X25519_PRIV_DER)?
+    let parsed: EncryptedPrivateKeyInfoRef = parse_encrypted_private_key_info_ref(enc_doc.as_bytes())?
+    let .Pbkdf2(dec_kp) = parsed.pbes2.kdf else { assert false; return }
+    assert dec_kp.key_length == .Some(24u32)
+    let pt_doc: SecretDocument = parsed.decrypt(enc_doc.as_bytes(), b"aes192-pw")?
+    assert std.bytes.eq(pt_doc.as_bytes(), VEC_X25519_PRIV_DER)
+
+    // Mismatched explicit keyLength (16 for AES-256) must fail InvalidKeyLength
+    let bad_kp: Pbkdf2Params = Pbkdf2Params.new(salt, 4u32, .Some(16u32), .HmacWithSha256)?
+    let bad_params: Pbes2Params = Pbes2Params { kdf: .Pbkdf2(bad_kp), cipher: .Aes256Cbc(iv) }
+    let bad_res: Result<SecretDocument, Error> = try encrypt_private_key_der_with_params(bad_params, b"pw", VEC_X25519_PRIV_DER)
+    match bad_res {
+        .Ok(_) => assert false,
+        .Err(e) => assert e == .InvalidKeyLength,
+    }
+}
+
+test "pem_line_endings_and_non64_wrapped_decode" {
+    let pk: PrivateKeyInfo = PrivateKeyInfo.from_der(VEC_ED25519_PRIV_V1_DER)?
+    let pem_crlf: str = pk.to_pem(.CRLF)?
+    let pem_cr: str = pk.to_pem(.CR)?
+    let d1: PrivateKeyInfo = PrivateKeyInfo.from_pem(pem_crlf)?
+    let d2: PrivateKeyInfo = PrivateKeyInfo.from_pem(pem_cr)?
+    assert PrivateKeyInfo.ct_eq(pk, d1)
+    assert PrivateKeyInfo.ct_eq(pk, d2)
+
+    // Decode PEM wrapped at non-multiple-of-4 line lengths (e.g. 17-char lines)
+    let weird_pem: str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwB\nCIEIBftnHPp22SewY\nmmEoMcX8VwI4IHwaq\nd+9LFPj/15eqF\n-----END PRIVATE KEY-----\n"
+    let d3: PrivateKeyInfo = PrivateKeyInfo.from_pem(weird_pem)?
+    assert PrivateKeyInfo.ct_eq(pk, d3)
+}
+
+test "owned_builders_algorithm_spki_and_one_asymmetric_key" {
+    let ec_alg: AlgorithmIdentifier = AlgorithmIdentifier.with_oid_param(OID_EC_PUBLIC_KEY, OID_P384)?
+    let alg_doc: Document = ec_alg.to_der()?
+    let alg_ref: AlgorithmIdentifierRef = AlgorithmIdentifierRef.from_der(alg_doc.as_bytes())?
+    assert alg_ref.oid == OID_EC_PUBLIC_KEY
+    assert alg_ref.parameters_oid(alg_doc.as_bytes())? == OID_P384
+
+    let pub_raw: [u8; 32] = [0x33u8; 32]
+    let priv_raw: [u8; 34] = [0x44u8; 34]
+    let v2: PrivateKeyInfo = PrivateKeyInfo.new_v2(
+        AlgorithmIdentifier.new(OID_ED448),
+        priv_raw,
+        BitString.from_bytes(pub_raw)?,
+    )
+    assert v2.version() == .V2
+    let v2_der: SecretDocument = v2.to_der()?
+    let v2_ref: PrivateKeyInfoRef = parse_private_key_info_ref(v2_der.as_bytes())?
+    assert v2_ref.version == .V2
+    assert v2_ref.algorithm.oid == OID_ED448
+    let .Some(pk_bs) = v2_ref.public_key else { assert false; return }
+    assert std.bytes.eq(pk_bs.raw_bytes(v2_der.as_bytes()), pub_raw)
+
+    let spki: SubjectPublicKeyInfo = SubjectPublicKeyInfo.new(
+        AlgorithmIdentifier.new(OID_X448),
+        BitString.from_bytes(pub_raw)?,
+    )
+    let spki_pem: str = spki.to_pem(.LF)?
+    let spki2: SubjectPublicKeyInfo = SubjectPublicKeyInfo.from_pem(spki_pem)?
+    assert spki == spki2
+    assert std.bytes.eq(spki2.fingerprint_bytes(), std.crypto.sha256(pub_raw))
+}

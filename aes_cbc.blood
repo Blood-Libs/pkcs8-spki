@@ -1,0 +1,503 @@
+/// Pure Blood FIPS 197 AES-128 / AES-192 / AES-256 CBC encryption and
+/// decryption with constant-time PKCS#7 unpadding, plus PBKDF2-HMAC-SHA384
+/// and zero-allocation PBES2 key derivation helpers.
+///
+/// All sensitive round-key schedules, block states, and intermediate KDF
+/// buffers are wiped on exit via `defer std.mem.volatile_zero`.
+namespace pkcs8_spki
+
+// ---------------------------------------------------------------------------
+// Compile-time FIPS 197 AES S-Box & Inverse S-Box (GF(2^8) mod 0x11B)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_xtime(a: u8) -> u8 {
+    let hi: u8 = if (a & 0x80u8) != 0u8 { 0x1Bu8 } else { 0x00u8 }
+    (a << 1u8) ^ hi
+}
+
+@overflow(wrap)
+priv fn gf_mul(a: u8, b: u8) -> u8 {
+    let p: u8 = 0u8
+    let aa: u8 = a
+    let bb: u8 = b
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if (bb & 1u8) != 0u8 {
+            p = p ^ aa
+        }
+        aa = aes_xtime(aa)
+        bb = bb >> 1u8
+        i += 1u64
+    }
+    p
+}
+
+/// Multiplicative inverse in GF(2^8) (`x^254`, with `0 -> 0`).
+@overflow(wrap)
+priv fn gf_inv(x: u8) -> u8 {
+    if x == 0u8 {
+        return 0u8
+    }
+    let acc: u8 = 1u8
+    let base: u8 = x
+    let exp: u8 = 254u8
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if (exp & 1u8) != 0u8 {
+            acc = gf_mul(acc, base)
+        }
+        base = gf_mul(base, base)
+        exp = exp >> 1u8
+        i += 1u64
+    }
+    acc
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rotl8(x: u8, n: u8) -> u8 {
+    (x << n) | (x >> (8u8 - n))
+}
+
+@overflow(wrap)
+priv fn make_aes_sbox() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let b: u8 = gf_inv(i.to_u8())
+        let s: u8 = b ^ rotl8(b, 1u8) ^ rotl8(b, 2u8) ^ rotl8(b, 3u8) ^ rotl8(b, 4u8) ^ 0x63u8
+        t[i] = s
+        i += 1u64
+    }
+    t
+}
+
+priv fn make_aes_inv_sbox(sbox: [u8; 256]) -> [u8; 256] {
+    let inv: [u8; 256] = [0u8; 256]
+    let i: u64 = 0u64
+    while i < 256u64 {
+        inv[sbox[i].to_u64()] = i.to_u8()
+        i += 1u64
+    }
+    inv
+}
+
+priv const AES_SBOX: [u8; 256] = make_aes_sbox()
+priv const AES_INV_SBOX: [u8; 256] = make_aes_inv_sbox(AES_SBOX)
+
+// ---------------------------------------------------------------------------
+// FIPS 197 Key Expansion & Single-Block Encrypt / Decrypt (AES-128 / 192 / 256)
+// ---------------------------------------------------------------------------
+
+/// Expands a 16-, 24-, or 32-byte AES key into `rk[0..16*(Nr+1)]`, returning `Nr` (10, 12, or 14).
+@overflow(wrap)
+priv fn aes_key_expand(key: [u8], mut rk: [u8; 240]) -> u64 fails { Error } {
+    let klen: u64 = key.len()
+    if klen != 16u64 && klen != 24u64 && klen != 32u64 {
+        fail .InvalidKeyLength
+    }
+    let nk: u64 = klen >> 2u64
+    let nr: u64 = nk + 6u64
+    let total_words: u64 = 4u64 * (nr + 1u64)
+
+    let _ = std.slice.copy_bytes(mut rk[0u64..klen], key)
+
+    let rcon: u8 = 1u8
+    let i: u64 = nk
+    while i < total_words {
+        let prev: u64 = (i - 1u64) * 4u64
+        let t0: u8 = rk[prev]
+        let t1: u8 = rk[prev + 1u64]
+        let t2: u8 = rk[prev + 2u64]
+        let t3: u8 = rk[prev + 3u64]
+
+        let rem: u64 = i % nk
+        if rem == 0u64 {
+            let n0: u8 = AES_SBOX[t1.to_u64()] ^ rcon
+            let n1: u8 = AES_SBOX[t2.to_u64()]
+            let n2: u8 = AES_SBOX[t3.to_u64()]
+            let n3: u8 = AES_SBOX[t0.to_u64()]
+            t0 = n0
+            t1 = n1
+            t2 = n2
+            t3 = n3
+            rcon = aes_xtime(rcon)
+        } else if nk == 8u64 && rem == 4u64 {
+            t0 = AES_SBOX[t0.to_u64()]
+            t1 = AES_SBOX[t1.to_u64()]
+            t2 = AES_SBOX[t2.to_u64()]
+            t3 = AES_SBOX[t3.to_u64()]
+        }
+
+        let base: u64 = (i - nk) * 4u64
+        let dst: u64 = i * 4u64
+        rk[dst] = rk[base] ^ t0
+        rk[dst + 1u64] = rk[base + 1u64] ^ t1
+        rk[dst + 2u64] = rk[base + 2u64] ^ t2
+        rk[dst + 3u64] = rk[base + 3u64] ^ t3
+        i += 1u64
+    }
+    nr
+}
+
+@inline(always)
+priv fn aes_add_round_key(mut s: [u8; 16], rk: [u8; 240], round: u64) {
+    let off: u64 = round * 16u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        s[i] = s[i] ^ rk[off + i]
+        i += 1u64
+    }
+}
+
+@inline(always)
+priv fn aes_sub_bytes(mut s: [u8; 16]) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        s[i] = AES_SBOX[s[i].to_u64()]
+        i += 1u64
+    }
+}
+
+@inline(always)
+priv fn aes_inv_sub_bytes(mut s: [u8; 16]) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        s[i] = AES_INV_SBOX[s[i].to_u64()]
+        i += 1u64
+    }
+}
+
+@inline(always)
+priv fn aes_shift_rows(mut s: [u8; 16]) {
+    // Row 1: left by 1
+    let t1: u8 = s[1u64]
+    s[1u64] = s[5u64]
+    s[5u64] = s[9u64]
+    s[9u64] = s[13u64]
+    s[13u64] = t1
+    // Row 2: left by 2
+    let t2: u8 = s[2u64]
+    let t6: u8 = s[6u64]
+    s[2u64] = s[10u64]
+    s[6u64] = s[14u64]
+    s[10u64] = t2
+    s[14u64] = t6
+    // Row 3: left by 3 (= right by 1)
+    let t15: u8 = s[15u64]
+    s[15u64] = s[11u64]
+    s[11u64] = s[7u64]
+    s[7u64] = s[3u64]
+    s[3u64] = t15
+}
+
+@inline(always)
+priv fn aes_inv_shift_rows(mut s: [u8; 16]) {
+    // Row 1: right by 1
+    let t13: u8 = s[13u64]
+    s[13u64] = s[9u64]
+    s[9u64] = s[5u64]
+    s[5u64] = s[1u64]
+    s[1u64] = t13
+    // Row 2: right by 2
+    let t2: u8 = s[2u64]
+    let t6: u8 = s[6u64]
+    s[2u64] = s[10u64]
+    s[6u64] = s[14u64]
+    s[10u64] = t2
+    s[14u64] = t6
+    // Row 3: right by 3 (= left by 1)
+    let t3: u8 = s[3u64]
+    s[3u64] = s[7u64]
+    s[7u64] = s[11u64]
+    s[11u64] = s[15u64]
+    s[15u64] = t3
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn aes_mix_columns(mut s: [u8; 16]) {
+    let c: u64 = 0u64
+    while c < 16u64 {
+        let s0: u8 = s[c]
+        let s1: u8 = s[c + 1u64]
+        let s2: u8 = s[c + 2u64]
+        let s3: u8 = s[c + 3u64]
+        let t: u8 = s0 ^ s1 ^ s2 ^ s3
+        s[c] = s0 ^ t ^ aes_xtime(s0 ^ s1)
+        s[c + 1u64] = s1 ^ t ^ aes_xtime(s1 ^ s2)
+        s[c + 2u64] = s2 ^ t ^ aes_xtime(s2 ^ s3)
+        s[c + 3u64] = s3 ^ t ^ aes_xtime(s3 ^ s0)
+        c += 4u64
+    }
+}
+
+/// Branchless FIPS 197 `InvMixColumns` using Daemen-Rijmen preprocessing:
+/// `(5 + 4x^2) * MixColumns = InvMixColumns` in GF(2^8)[x] / (x^4 + 1).
+@inline(always)
+@overflow(wrap)
+priv fn aes_inv_mix_columns(mut s: [u8; 16]) {
+    let c: u64 = 0u64
+    while c < 16u64 {
+        let u: u8 = aes_xtime(aes_xtime(s[c] ^ s[c + 2u64]))
+        let v: u8 = aes_xtime(aes_xtime(s[c + 1u64] ^ s[c + 3u64]))
+        s[c] = s[c] ^ u
+        s[c + 1u64] = s[c + 1u64] ^ v
+        s[c + 2u64] = s[c + 2u64] ^ u
+        s[c + 3u64] = s[c + 3u64] ^ v
+        c += 4u64
+    }
+    aes_mix_columns(mut s)
+}
+
+/// Encrypts one 16-byte block in place with expanded round keys `rk` and `nr` rounds.
+priv fn aes_encrypt_block(rk: [u8; 240], nr: u64, mut block: [u8; 16]) {
+    aes_add_round_key(mut block, rk, 0u64)
+    let r: u64 = 1u64
+    while r < nr {
+        aes_sub_bytes(mut block)
+        aes_shift_rows(mut block)
+        aes_mix_columns(mut block)
+        aes_add_round_key(mut block, rk, r)
+        r += 1u64
+    }
+    aes_sub_bytes(mut block)
+    aes_shift_rows(mut block)
+    aes_add_round_key(mut block, rk, nr)
+}
+
+/// Decrypts one 16-byte block in place with expanded round keys `rk` and `nr` rounds.
+priv fn aes_decrypt_block(rk: [u8; 240], nr: u64, mut block: [u8; 16]) {
+    aes_add_round_key(mut block, rk, nr)
+    let r: u64 = nr - 1u64
+    while r > 0u64 {
+        aes_inv_shift_rows(mut block)
+        aes_inv_sub_bytes(mut block)
+        aes_add_round_key(mut block, rk, r)
+        aes_inv_mix_columns(mut block)
+        r -= 1u64
+    }
+    aes_inv_shift_rows(mut block)
+    aes_inv_sub_bytes(mut block)
+    aes_add_round_key(mut block, rk, 0u64)
+}
+
+/// Encrypts a single 16-byte AES-128/192/256 block (exported for FIPS 197 test vectors).
+pub fn aes_encrypt_block_oneshot(key: [u8], input: [u8; 16]) -> [u8; 16] fails { Error } {
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero(mut rk)
+    let nr: u64 = aes_key_expand(key, mut rk)?
+    let st: [u8; 16] = input
+    aes_encrypt_block(rk, nr, mut st)
+    st
+}
+
+/// Decrypts a single 16-byte AES-128/192/256 block (exported for FIPS 197 test vectors).
+pub fn aes_decrypt_block_oneshot(key: [u8], input: [u8; 16]) -> [u8; 16] fails { Error } {
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero(mut rk)
+    let nr: u64 = aes_key_expand(key, mut rk)?
+    let st: [u8; 16] = input
+    aes_decrypt_block(rk, nr, mut st)
+    st
+}
+
+// ---------------------------------------------------------------------------
+// AES-CBC with PKCS#7 Padding & Constant-Time Unpadding
+// ---------------------------------------------------------------------------
+
+/// Exact ciphertext byte length for AES-CBC with PKCS#7 padding (`(len / 16 + 1) * 16`).
+@inline(always)
+pub fn aes_cbc_padded_len(plaintext_len: u64) -> u64 {
+    ((plaintext_len >> 4u64) + 1u64) << 4u64
+}
+
+/// Encrypts `plaintext` with AES-128/192/256-CBC and PKCS#7 padding directly
+/// into `out[0..]` with zero heap allocations, returning ciphertext bytes written.
+pub fn aes_cbc_encrypt_into(key: [u8], iv: [u8; 16], plaintext: [u8], mut out: [u8]) -> u64 fails { Error } {
+    let n: u64 = plaintext.len()
+    let total: u64 = aes_cbc_padded_len(n)
+    if out.len() < total {
+        fail .BufferTooSmall
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero(mut rk)
+    let nr: u64 = aes_key_expand(key, mut rk)?
+
+    let chain: [u8; 16] = iv
+    defer std.mem.volatile_zero(mut chain)
+    let blk: [u8; 16] = [0u8; 16]
+    defer std.mem.volatile_zero(mut blk)
+
+    let full_end: u64 = n & ~15u64
+    let pos: u64 = 0u64
+    while pos < full_end {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            blk[i] = plaintext[pos + i] ^ chain[i]
+            i += 1u64
+        }
+        aes_encrypt_block(rk, nr, mut blk)
+        let _ = std.slice.copy_bytes(mut out[pos..(pos + 16u64)], blk)
+        chain = blk
+        pos += 16u64
+    }
+
+    // Final block with PKCS#7 padding (1..=16 bytes of value `pad`)
+    let rem: u64 = n - full_end
+    let pad: u8 = (16u64 - rem).to_u8()
+    let i: u64 = 0u64
+    while i < rem {
+        blk[i] = plaintext[full_end + i] ^ chain[i]
+        i += 1u64
+    }
+    while i < 16u64 {
+        blk[i] = pad ^ chain[i]
+        i += 1u64
+    }
+    aes_encrypt_block(rk, nr, mut blk)
+    let _ = std.slice.copy_bytes(mut out[pos..(pos + 16u64)], blk)
+    total
+}
+
+/// Constant-time PKCS#7 padding verification on a 16-byte final decrypted block.
+/// Returns `(valid_bit, pad_len)` where `valid_bit` is `1` iff padding is valid
+/// (`1 <= pad <= 16` and all trailing `pad` bytes equal `pad`), with no branches
+/// on secret padding bytes.
+@overflow(wrap)
+priv fn verify_pkcs7_pad_ct(last_block: [u8]) -> (u64, u64) requires last_block.len == 16 {
+    let pad: u64 = last_block[15u64].to_u64().black_box()
+    // Check 1 <= pad <= 16 without branching:
+    // pad_ge_1 = 1 iff pad >= 1 (i.e. borrow of pad - 1 is 0)
+    let pad_ge_1: u64 = 1u64 ^ std.crypto.ct_borrow_u64(pad, 1u64, pad.wrapping_sub(1u64))
+    // pad_le_16 = 1 iff pad <= 16 (i.e. borrow of 16 - pad is 0)
+    let pad_le_16: u64 = 1u64 ^ std.crypto.ct_borrow_u64(16u64, pad, 16u64.wrapping_sub(pad))
+    let range_ok: u64 = (pad_ge_1 & pad_le_16).black_box()
+
+    let bad: u64 = (1u64 ^ range_ok).black_box()
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let dist: u64 = 16u64 - j // 16 down to 1
+        // in_pad = 1 iff dist <= pad (i.e. borrow of pad - dist is 0)
+        let in_pad: u64 = 1u64 ^ std.crypto.ct_borrow_u64(pad, dist, pad.wrapping_sub(dist))
+        let mask: u64 = std.crypto.ct_mask_u64(in_pad)
+        let diff: u64 = (last_block[j].to_u64() ^ pad) & mask
+        bad = (bad | diff).black_box()
+        j += 1u64
+    }
+    let ok: u64 = std.crypto.ct_is_zero_u64(bad)
+    (ok, pad)
+}
+
+/// Decrypts AES-128/192/256-CBC `ciphertext` into `out[0..]` and verifies
+/// PKCS#7 padding in constant time with zero heap allocations.
+/// On padding failure, wipes all written bytes in `out` before failing `.DecryptFailed`.
+pub fn aes_cbc_decrypt_into(key: [u8], iv: [u8; 16], ciphertext: [u8], mut out: [u8]) -> u64 fails { Error } {
+    let n: u64 = ciphertext.len()
+    if n == 0u64 || (n & 15u64) != 0u64 {
+        fail .DecryptFailed
+    }
+    if out.len() < n {
+        fail .BufferTooSmall
+    }
+    let rk: [u8; 240] = [0u8; 240]
+    defer std.mem.volatile_zero(mut rk)
+    let nr: u64 = aes_key_expand(key, mut rk)?
+
+    let chain: [u8; 16] = iv
+    defer std.mem.volatile_zero(mut chain)
+    let blk: [u8; 16] = [0u8; 16]
+    defer std.mem.volatile_zero(mut blk)
+    let next_chain: [u8; 16] = [0u8; 16]
+    defer std.mem.volatile_zero(mut next_chain)
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let _ = std.slice.copy_bytes(mut blk, ciphertext[pos..(pos + 16u64)])
+        next_chain = blk
+        aes_decrypt_block(rk, nr, mut blk)
+        let i: u64 = 0u64
+        while i < 16u64 {
+            out[pos + i] = blk[i] ^ chain[i]
+            i += 1u64
+        }
+        chain = next_chain
+        pos += 16u64
+    }
+
+    let (ok, pad): (u64, u64) = verify_pkcs7_pad_ct(out[(n - 16u64)..n])
+    if ok != 1u64 {
+        std.mem.volatile_zero(mut out[0u64..n])
+        fail .DecryptFailed
+    }
+    let pt_len: u64 = n - pad
+    // Wipe the padding tail bytes in `out`
+    std.mem.volatile_zero(mut out[pt_len..n])
+    pt_len
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation PBKDF2-HMAC-SHA384 (extending `std.crypto.pbkdf2_hmac_sha{1,256,512}_into`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation RFC 8018 §5.2 PBKDF2-HMAC-SHA384 directly into `out[0..]`.
+pub fn pbkdf2_hmac_sha384_into(password: [u8], salt: [u8], iterations: u32, mut out: [u8]) fails { Error } {
+    if iterations == 0u32 {
+        fail .InvalidIterations
+    }
+    let out_len: u64 = out.len()
+    if out_len == 0u64 {
+        fail .InvalidKeyLength
+    }
+    let base: std.crypto.HmacSha384 = std.crypto.HmacSha384.new(password)
+    defer base.wipe()
+    let base_salt: std.crypto.HmacSha384 = base.fork()
+    defer base_salt.wipe()
+    base_salt.update(salt)
+
+    let mac: std.crypto.HmacSha384 = base.fork()
+    defer mac.wipe()
+    let u: [u8; 48] = [0u8; 48]
+    defer std.mem.volatile_zero(mut u)
+    let t: [u8; 48] = [0u8; 48]
+    defer std.mem.volatile_zero(mut t)
+    let ctr: [u8; 4] = [0u8; 4]
+    defer std.mem.volatile_zero(mut ctr)
+
+    let at: u64 = 0u64
+    let block_idx: u32 = 1u32
+    while at < out_len {
+        std.bytes.store_u32_be_slice(mut ctr, 0u64, block_idx)
+        mac = base_salt.fork()
+        mac.update(ctr)
+        mac.finish_into_wipe(mut u)
+        let k: u64 = 0u64
+        while k < 48u64 {
+            t[k] = u[k]
+            k += 1u64
+        }
+
+        let iter: u32 = 1u32
+        while iter < iterations {
+            mac = base.fork()
+            mac.update(u)
+            mac.finish_into_wipe(mut u)
+            let j: u64 = 0u64
+            while j < 48u64 {
+                t[j] = t[j] ^ u[j]
+                j += 1u64
+            }
+            iter += 1u32
+        }
+
+        let rem: u64 = out_len - at
+        let take: u64 = if rem < 48u64 { rem } else { 48u64 }
+        let _ = std.slice.copy_bytes(mut out[at..(at + take)], t[0u64..take])
+        at += take
+        if at < out_len {
+            block_idx += 1u32
+        }
+    }
+}

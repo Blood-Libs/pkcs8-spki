@@ -1,0 +1,93 @@
+/// Error types for `pkcs8_spki`, mirroring `pkcs8::Error`, `pkcs8::KeyError`,
+/// `spki::Error`, `der::ErrorKind`, `pem_rfc7468::Error`, and `pkcs5::Error`.
+namespace pkcs8_spki
+
+/// Key-specific validation errors mirroring `pkcs8::KeyError`.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeyError {
+    /// Key material is invalid for the algorithm.
+    Invalid,
+    /// Key material is shorter than required.
+    TooShort,
+    /// Key material is longer than allowed.
+    TooLong,
+}
+
+/// Unified zero-allocation error type for ASN.1 DER, PEM (RFC 7468),
+/// SPKI (RFC 5280), PKCS#8 (RFC 5208 / RFC 5958), and PKCS#5 PBES2 (RFC 8018).
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    // --- ASN.1 DER errors ---
+    /// Input ended before a complete TLV or field could be read.
+    UnexpectedEof,
+    /// Encountered an unexpected ASN.1 tag.
+    InvalidTag,
+    /// Malformed or out-of-range ASN.1 length field.
+    InvalidLength,
+    /// Indefinite length (`0x80`) is forbidden in strict DER.
+    IndefiniteLength,
+    /// Non-canonical DER encoding (non-minimal length, integer, or padding).
+    Noncanonical,
+    /// Unexpected trailing bytes after the end of a DER document or sequence.
+    TrailingData,
+    /// Malformed ASN.1 `OBJECT IDENTIFIER` (empty, non-minimal base-128, or invalid arc).
+    OidMalformed,
+    /// Malformed ASN.1 `BIT STRING` (`unused_bits > 7`, non-zero unused pad bits, or empty with unused bits).
+    InvalidBitString,
+    /// Malformed ASN.1 `INTEGER` (empty, negative where unsigned required, or non-minimal).
+    InvalidInteger,
+    /// Caller-supplied output buffer is too small for the encoded output.
+    BufferTooSmall,
+    /// Arithmetic or container length overflow.
+    Overflow,
+
+    // --- PKCS#8 / SPKI structure errors ---
+    /// PKCS#8 `version` is not `V1 (0)` or `V2 (1)`.
+    InvalidVersion,
+    /// PKCS#8 v2 (`OneAsymmetricKey`) is missing its `[1]` `publicKey` field (`pkcs8 0.11` strict parity).
+    MissingPublicKey,
+    /// PKCS#8 v1 (`PrivateKeyInfo`) unexpectedly contains a `[1]` `publicKey` field.
+    UnexpectedPublicKey,
+    /// Malformed cryptographic key payload.
+    KeyMalformed(KeyError),
+    /// Malformed or unexpected `AlgorithmIdentifier.parameters`.
+    ParametersMalformed,
+
+    // --- RFC 7468 PEM errors ---
+    /// Missing `-----BEGIN <LABEL>-----` or `-----END <LABEL>-----` boundary.
+    PemMissingBoundary,
+    /// Invalid RFC 7468 PEM encapsulation label syntax.
+    PemInvalidLabel,
+    /// `BEGIN` and `END` PEM labels do not match.
+    PemMismatchedLabel,
+    /// PEM label does not match the expected document type (e.g. `"PRIVATE KEY"`).
+    PemUnexpectedLabel,
+    /// Invalid Base64 character, padding, or non-zero trailing bits in PEM body.
+    PemInvalidBase64,
+    /// Malformed PEM line structure or encoding.
+    PemInvalidEncoding,
+    /// Unexpected non-whitespace trailing data after `-----END <LABEL>-----`.
+    PemTrailingData,
+
+    // --- PKCS#5 PBES2 / Encryption errors ---
+    /// Unsupported encryption algorithm OID (only PBES2 `1.2.840.113549.1.5.13` is supported).
+    UnsupportedAlgorithm,
+    /// Unsupported PBES2 KDF OID (supports PBKDF2 and scrypt).
+    UnsupportedKdf,
+    /// Unsupported PBKDF2 PRF OID (supports HMAC-SHA-1/256/384/512).
+    UnsupportedPrf,
+    /// Unsupported symmetric cipher OID (supports AES-128/192/256-CBC).
+    UnsupportedCipher,
+    /// Invalid PBES2 / PBKDF2 / scrypt parameter encoding or bounds.
+    InvalidParameters,
+    /// Salt is empty or exceeds the maximum stack salt length (64 bytes).
+    InvalidSalt,
+    /// PBKDF2 iteration count is zero or invalid.
+    InvalidIterations,
+    /// Cipher IV has wrong length (must be 16 bytes for AES-CBC).
+    InvalidIv,
+    /// Derived key length does not match the cipher's required key size.
+    InvalidKeyLength,
+    /// Decryption failed (wrong password, corrupted ciphertext, or invalid PKCS#7 padding).
+    DecryptFailed,
+}

@@ -1,8 +1,18 @@
 # `pkcs8_spki` — Pure Blood PKCS#8, SPKI, PEM & PBES2 Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/pkcs8-spki@v0.1.0 --name pkcs8_spki` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/pkcs8-spki/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/pkcs8-spki/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/pkcs8-spki@v0.1.0 --name pkcs8_spki`
+> **Docs & Benchmarks:** [blood-libs.github.io/pkcs8-spki/](https://blood-libs.github.io/pkcs8-spki/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Security & Crypto
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.270 ms | 0.579 ms | **Blood 2.15× faster** |
+| WASM32 `Oz` gz | 15.7 KiB | 45.7 KiB | -66% |
+| Native ELF / RSS | 187.9 KiB / 1928 KiB | 393.0 KiB / 2404 KiB | -52% ELF |
+| LLVM Tests | 20/20 passed (0.90s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room pure **Blood `v0.0.26`** implementation of **RFC 5208 / RFC 5958 PKCS#8**
 (`PrivateKeyInfo`, `OneAsymmetricKey` v2 with optional `[0]` `attributes` and `[1]`

@@ -1,0 +1,28 @@
+# pkcs8-spki (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep RFC 5958 PKCS#8, RFC 5280 SPKI, RFC 7468 PEM & PKCS#5 PBES2 (PBKDF2/scrypt + AES-CBC) DER/PEM codec: @budget(max_heap_allocs: 0), OpenSSL vector verified & pkcs8 0.11.0 parity
+
+- Version: v0.1.0
+- Package name: pkcs8_spki
+- Install: `blood pkg add github:Blood-Libs/pkcs8-spki@v0.1.0 --name pkcs8_spki`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/pkcs8-spki
+- Docs: https://blood-libs.github.io/pkcs8-spki/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.270 ms vs Rust 0.579 ms (2.15x Rust/Blood)
+- WASM32: Blood 0.388 ms vs Rust 1.071 ms
+- Native ELF: Blood 187.9 KiB vs Rust 393.0 KiB (-52%)
+- Peak RSS: Blood 1928 KiB vs Rust 2404 KiB (-20%)
+
+## Modules (7 source files, 5247 LOC, 41 pub fn)
+- `aes_cbc.blood` (503 LOC, 6 pub fn, 0 pub types)
+- `der.blood` (961 LOC, 15 pub fn, 18 pub types)
+- `error.blood` (93 LOC, 0 pub fn, 2 pub types)
+- `oids.blood` (147 LOC, 1 pub fn, 25 pub types)
+- `pem.blood` (395 LOC, 7 pub fn, 4 pub types)
+- `pkcs8.blood` (1394 LOC, 6 pub fn, 12 pub types)
+- `spki.blood` (572 LOC, 6 pub fn, 6 pub types)
